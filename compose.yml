@@ -1,0 +1,19 @@
+networks:
+  unabatedshagie:
+    external: true
+    name: unabatedshagie
+services:
+  artwork-sync:
+    container_name: artwork-sync
+    image: ghcr.io/xela-nosretap/plex-images:latest
+    user: "${PUID}:${PGID}"
+    env_file: .env
+    networks:
+      - unabatedshagie
+    ports:
+      - 10010:8080
+    restart: unless-stopped
+    volumes:
+      - ${DOWNLOADS}/artwork:/incoming
+      - ${DOCKER}/kometa/config/assets:/assets
+      - ${DOCKER}/artwork-sync:/data

@@ -1,0 +1,362 @@
+import io
+import os
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from datetime import datetime, time as clock
+from pathlib import Path
+
+from PIL import Image
+
+from artwork_sync import library, names
+from artwork_sync.config import Settings
+from artwork_sync.library import Item, Library
+from artwork_sync.service import Refused, Service
+from artwork_sync.web import make_server
+
+
+def picture(mode="RGB", fmt="PNG", colour=0):
+    out = io.BytesIO()
+    Image.new(mode, (20, 30), colour).save(out, fmt)
+    return out.getvalue()
+
+
+TV = [
+    Item("tvdb:1", "I Am a Killer", 2018, "I Am a Killer (2018)"),
+    Item("tvdb:2", "Shameless (US)", 2011, "Shameless US (2011)"),
+    Item("tvdb:3", "Shameless", 2004, "Shameless (2004)"),
+    Item("tvdb:4", "Batman: The Animated Series", 1992, "Batman The Animated Series (1992)"),
+    Item("tvdb:5", "Fool Me Once", 2024, "Fool Me Once (2024)"),
+    Item("tvdb:6", "Shōgun", 2024, "Shogun (2024)"),
+    Item("tvdb:7", "Star Trek: The Animated Series", 1973,
+         "Star Trek The Animated Series (1973)", 1992, ("Star Trek",)),
+]
+MOVIES = [
+    Item("tmdb:1", "Avengers: Endgame", 2019, "Avengers- Endgame (2019)", 1),
+    Item("tmdb:2", "The Avengers", 2012, "The Avengers (2012)", 2),
+    Item("tmdb:3", "It", 2017, "IT (2017)", 3),
+]
+
+
+class Names(unittest.TestCase):
+    def test_artwork(self):
+        cases = {
+            "High Potential (2024)": ("High Potential", 2024, "poster"),
+            "High Potential (2024) - Season 01": ("High Potential", 2024, "Season01"),
+            "High Potential (2024) - Season 1 - Backdrop": ("High Potential", 2024, "Season01_background"),
+            "High Potential (2024) - Backdrop": ("High Potential", 2024, "background"),
+            "High Potential (2024) - Specials": ("High Potential", 2024, "Season00"),
+            "High Potential (2024) - S1 E2": ("High Potential", 2024, "S01E02"),
+            "One Piece (1999) - S01 E100": ("One Piece", 1999, "S01E100"),
+            "America in Color (2017) - Logo": ("America in Color", 2017, "logo"),
+            "Avengers - Endgame (2019)": ("Avengers - Endgame", 2019, "poster"),
+            "The Avengers Collection": ("The Avengers", None, "poster"),
+            "The Avengers Collection - Backdrop": ("The Avengers", None, "background"),
+            "Avengers - Endgame (2019) - Something": ("Avengers - Endgame", 2019, None),
+        }
+        for stem, expected in cases.items():
+            art = names.parse_artwork(stem)
+            self.assertEqual((art.title, art.year, art.role), expected, stem)
+        self.assertTrue(names.parse_artwork("The Avengers (2012) - Thumb").ignored)
+
+    def test_folder(self):
+        f = names.parse_folder("Star Wars (1977) {imdb-tt0076759} {tmdb-11}")
+        self.assertEqual((f.title, f.year, f.tmdb), ("Star Wars", 1977, 11))
+        self.assertIsNone(names.parse_folder("Avengers").year)
+        for bad in ("", ".", "..", "../x", "a/b", "a\\b", ".hidden", "a\nb"):
+            with self.assertRaises(ValueError):
+                names.safe_folder(bad)
+
+
+class Matching(unittest.TestCase):
+    def test_match(self):
+        lib = Library(TV)
+        for title, year, folder in [
+            ("I AM A KILLER", 2018, "I Am a Killer (2018)"),
+            ("Shameless", 2011, "Shameless US (2011)"),
+            ("Shameless", 2004, "Shameless (2004)"),
+            ("Batman - The Animated Series", 1992, "Batman The Animated Series (1992)"),
+            ("Shogun", 2024, "Shogun (2024)"),
+            ("Star Trek", 1973, "Star Trek The Animated Series (1973)"),
+        ]:
+            self.assertEqual(lib.match(title, year).item.folder, folder)
+        near = lib.match("Fool Me Once", 2023)
+        self.assertIsNone(near.item)
+        self.assertEqual(near.suggestions[0].year, 2024)
+        self.assertIsNone(lib.match("Nope", 2000).item)
+        self.assertEqual(lib.match("Anything", 1900, 1992).item.id, "tvdb:7")
+
+    def test_two_titles_is_not_a_match(self):
+        lib = Library([Item("a", "Foo!", 2000, "Foo! (2000)"), Item("b", "Foo", 2000, "Foo (2000)")])
+        self.assertIsNone(lib.match("Foo", 2000).item)
+
+
+class Base(unittest.TestCase):
+    report_only = False
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.s = Settings(root / "in", root / "assets", root / "data",
+                          report_only=self.report_only, settle_seconds=0)
+        self.s.is_quiet = lambda at=None: False
+        for d in (self.s.incoming, self.s.assets):
+            for kind in ("tv", "movies"):
+                (d / kind).mkdir(parents=True)
+        self.libs = {"tv": Library(TV), "movies": Library(MOVIES)}
+        self.service = Service(self.s, lambda kind, s: self.libs[kind])
+
+    def asset(self, path, data=b"old"):
+        p = self.s.assets / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+
+    def add_zip(self, kind, name, files):
+        with zipfile.ZipFile(self.s.incoming / kind / name, "w") as z:
+            for n, data in files.items():
+                z.writestr(n, data)
+
+    def poll(self):
+        self.service.process_incoming()
+        self.service.process_incoming()
+
+    def tree(self):
+        return sorted(str(p.relative_to(self.s.assets)) for p in self.s.assets.rglob("*") if p.is_file())
+
+    def pending(self):
+        return {(r["source"], r["target"], r["certain"]) for r in
+                self.service.store.all("select * from renames where status='pending'")}
+
+
+class Intake(Base):
+    def test_zip(self):
+        self.asset("movies/Avengers/poster.webp")
+        self.add_zip("movies", "The Avengers Collection Set [x].zip", {
+            "Avengers - Endgame (2019).png": picture(),
+            "Avengers - Endgame (2019) - Logo.png": picture("RGBA", colour=(1, 2, 3, 0)),
+            "Avengers - Endgame (2019) - Thumb.jpg": picture(fmt="JPEG"),
+            "The Avengers Collection.png": picture(),
+            "../../evil (2000).png": picture(),
+            "info.txt": b"hi",
+        })
+        self.poll()
+        self.assertEqual(self.tree(), [
+            "movies/Avengers- Endgame (2019)/logo.webp",
+            "movies/Avengers- Endgame (2019)/poster.webp",
+            "movies/Avengers/poster.webp"])
+        logo = Image.open(self.s.assets / "movies/Avengers- Endgame (2019)/logo.webp")
+        self.assertEqual((logo.format, logo.convert("RGBA").getpixel((0, 0))[3]), ("WEBP", 0))
+        self.assertEqual([p for p in self.s.incoming.rglob("*") if p.is_file()], [])
+        self.assertEqual(len(list(self.service.processed_dir.iterdir())), 1)
+        # The replaced collection poster was kept.
+        kept = [p for p in self.service.replaced_dir.rglob("*") if p.is_file()]
+        self.assertEqual([p.read_bytes() for p in kept], [b"old"])
+        self.assertEqual([r["title"] for r in self.service.store.all("select * from reviews")], ["evil"])
+
+    def test_waits_until_copy_finishes(self):
+        self.s.settle_seconds = 60
+        p = self.s.incoming / "tv" / "Shameless (2004).png"
+        p.write_bytes(picture()[:20])
+        self.poll()
+        p.write_bytes(picture())
+        self.poll()
+        self.assertEqual(self.tree(), [])
+        self.s.settle_seconds = 0
+        self.poll()
+        self.assertEqual(self.tree(), ["tv/Shameless (2004)/poster.webp"])
+
+    def test_bad_files_are_kept(self):
+        (self.s.incoming / "tv/broken.zip").write_bytes(b"not a zip")
+        (self.s.incoming / "tv/set.rar").write_bytes(b"rar")
+        (self.s.incoming / "tv/._Shameless (2004).png").write_bytes(b"mac")
+        self.poll(); self.poll()
+        self.assertTrue((self.s.incoming / "tv/broken.zip").exists())
+        self.assertTrue((self.s.incoming / "tv/set.rar").exists())
+        logged = self.service.store.all("select * from log")
+        self.assertEqual(len(logged), 2)
+
+    def test_api_down_leaves_files(self):
+        (self.s.incoming / "tv/Shameless (2004).png").write_bytes(picture())
+        good = self.libs.pop("tv")
+        self.poll()
+        self.assertEqual(self.tree(), [])
+        self.libs["tv"] = good
+        self.poll()
+        self.assertEqual(len(self.tree()), 1)
+
+    def test_quiet_time(self):
+        self.s.is_quiet = lambda at=None: True
+        (self.s.incoming / "tv/Shameless (2004).png").write_bytes(picture())
+        self.poll()
+        self.assertEqual(self.tree(), [])
+        with self.assertRaises(Refused):
+            self.service.approve([1])
+
+    def test_review(self):
+        (self.s.incoming / "movies/Violent Night (2022).png").write_bytes(picture())
+        (self.s.incoming / "movies/Violent Night Collection.png").write_bytes(picture())
+        self.poll()
+        self.assertEqual(self.tree(), [])
+        rows = {r["year"]: r["id"] for r in self.service.store.all("select * from reviews")}
+        with self.assertRaises(Refused):
+            self.service.file_review(rows[0], "../x")
+        self.service.file_review(rows[0], "Violent Night")
+        self.libs["movies"] = Library(MOVIES + [Item("tmdb:9", "Violent Night", 2022, "Violent Night (2022)", 9)])
+        self.service.sync()
+        self.assertEqual(self.tree(), ["movies/Violent Night (2022)/poster.webp", "movies/Violent Night/poster.webp"])
+        self.assertEqual(list(self.service.review_dir.iterdir()), [])
+
+    def test_new_art_joins_folder_waiting_for_rename(self):
+        self.asset("tv/I AM A KILLER (2018)/poster.webp")
+        self.service.sync()
+        (self.s.incoming / "tv/I Am a Killer (2018) - Season 1.png").write_bytes(picture())
+        self.poll()
+        self.assertEqual(self.tree(), ["tv/I AM A KILLER (2018)/Season01.webp", "tv/I AM A KILLER (2018)/poster.webp"])
+
+    def test_clean_up_only_own_copies(self):
+        self.asset("tv/Shameless (2004)/poster.webp")
+        old = self.service.processed_dir / "old.zip"
+        old.write_bytes(b"x")
+        for p in (old, self.s.assets / "tv/Shameless (2004)/poster.webp"):
+            os.utime(p, (1, 1))
+        self.service.clean_up()
+        self.assertFalse(old.exists())
+        self.assertEqual(len(self.tree()), 1)
+
+
+class Sync(Base):
+    def test_plan_and_approve(self):
+        for f in ("I AM A KILLER (2018)", "Shameless (2011)", "Shameless (2004)", "Fool Me Once (2023)", "Demon Slayer", "Unknown (1999)"):
+            self.asset(f"tv/{f}/poster.webp", f.encode())
+        self.service.sync()
+        self.assertEqual(self.pending(), {
+            ("I AM A KILLER (2018)", "I Am a Killer (2018)", 1),
+            ("Shameless (2011)", "Shameless US (2011)", 1),
+            ("Fool Me Once (2023)", "Fool Me Once (2024)", 0)})
+        ids = [r["id"] for r in self.service.store.all("select id from renames where certain=1")]
+        self.assertEqual(self.service.approve(ids), (2, []))
+        self.assertIn("I Am a Killer (2018)", self.service.folders("tv"))
+        self.assertEqual((self.s.assets / "tv/Shameless US (2011)/poster.webp").read_bytes(), b"Shameless (2011)")
+        self.assertEqual(self.service.approve(ids)[0], 0)
+        self.assertEqual(len(self.tree()), 6)
+
+    def test_adding_tmdb_ids(self):
+        self.asset("tv/Shogun (2024)/poster.webp")
+        self.service.sync()
+        # Title, year and format all change at once; only the ID still matches.
+        new = "Shogun Renamed (2025) {tmdb-126308}"
+        self.libs["tv"] = Library([Item("tvdb:6", "Shogun Renamed", 2025, new, 126308)])
+        self.service.sync()
+        self.assertEqual(self.pending(), {("Shogun (2024)", new, 1)})
+        self.service.approve([r["id"] for r in self.service.store.all("select id from renames")])
+        self.service.sync()
+        self.assertEqual(self.pending(), set())
+        self.assertEqual(self.tree(), [f"tv/{new}/poster.webp"])
+
+    def test_never_merges(self):
+        self.asset("tv/Shameless (2011)/poster.webp", b"a")
+        self.asset("tv/Shameless US (2011)/poster.webp", b"b")
+        self.service.sync()
+        self.assertEqual(self.pending(), set())
+        with self.assertRaises(Refused):
+            self.service._rename("tv", "Shameless (2011)", "Shameless US (2011)")
+        # Appears after the list was made
+        self.asset("tv/I AM A KILLER (2018)/poster.webp")
+        self.service.sync()
+        (row,) = self.service.store.all("select id from renames")
+        os.rename(self.s.assets / "tv/I AM A KILLER (2018)", self.s.assets / "tv/gone")
+        self.assertEqual(self.service.approve([row["id"]])[0], 0)
+
+    def test_two_folders_for_one_title(self):
+        self.asset("tv/Batman- The Animated Series (1992)/a.webp")
+        self.asset("tv/Batman_ The Animated Series (1992)/a.webp")
+        self.service.sync()
+        self.assertEqual({c for _, _, c in self.pending()}, {0})
+
+    def test_dismissed_stays_hidden(self):
+        self.asset("tv/Fool Me Once (2023)/poster.webp")
+        self.service.sync()
+        self.service.dismiss([r["id"] for r in self.service.store.all("select id from renames")])
+        self.service.sync()
+        self.assertEqual(self.pending(), set())
+        self.service.restore_dismissed()
+        self.assertEqual(len(self.pending()), 1)
+
+    def test_api_failure_keeps_list(self):
+        self.asset("tv/Fool Me Once (2023)/poster.webp")
+        self.service.sync()
+        self.libs.pop("tv")
+        self.service.sync()
+        self.assertEqual(len(self.pending()), 1)
+        self.assertIn("tv", self.service.problems)
+
+
+class ReportOnly(Base):
+    report_only = True
+
+    def test_changes_nothing(self):
+        self.asset("tv/I AM A KILLER (2018)/poster.webp")
+        incoming = self.s.incoming / "tv/Shameless (2004).png"
+        incoming.write_bytes(picture())
+        before = self.tree()
+        self.service.sync()
+        self.poll(); self.poll()
+        self.assertEqual(self.tree(), before)
+        self.assertTrue(incoming.exists())
+        with self.assertRaises(Refused):
+            self.service.approve([1])
+        text = [r["message"] for r in self.service.store.all("select * from log")]
+        self.assertEqual(sum("Would file 1" in t for t in text), 1)
+
+
+class Web(Base):
+    def test_page(self):
+        self.asset("tv/I AM A KILLER (2018)/poster.webp")
+        (self.s.incoming / "movies/<b>X & Y (2022).png").write_bytes(picture())
+        self.service.sync(); self.poll()
+        server = make_server(self.service, 0, "127.0.0.1")
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        get = lambda p: urllib.request.urlopen(base + p).read().decode()
+        page = get("/")
+        self.assertIn("I Am a Killer (2018)", page)
+        self.assertIn("&lt;b&gt;X &amp; Y", page)
+        self.assertNotIn("<b>X &", page)
+        row = self.service.store.one("select id from renames")["id"]
+
+        def post(token):
+            body = urllib.parse.urlencode({"token": token, "id": row, "action": "approve"}).encode()
+            return urllib.request.urlopen(base + "/renames", body).read().decode()
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            post("wrong")
+        self.assertEqual(error.exception.code, 403)
+        error.exception.close()
+        self.assertIn("I AM A KILLER (2018)", self.service.folders("tv"))
+        self.assertIn("Renamed 1 folder(s).", post(page.split('name="token" value="')[1].split('"')[0]))
+        self.assertIn("I Am a Killer (2018)", self.service.folders("tv"))
+
+
+class Config(unittest.TestCase):
+    def test_env(self):
+        env = {"SONARR_API_KEY": "a", "RADARR_API_KEY": "b"}
+        self.assertTrue(Settings.from_env(env).report_only)
+        self.assertTrue(Settings.from_env({**env, "REPORT_ONLY": "no"}).report_only)
+        self.assertFalse(Settings.from_env({**env, "REPORT_ONLY": "False"}).report_only)
+        with self.assertRaises(ValueError):
+            Settings.from_env({})
+        s = Settings.from_env(env)
+        self.assertTrue(s.is_quiet(datetime(2026, 1, 1, 6, 30)))
+        self.assertFalse(s.is_quiet(datetime(2026, 1, 1, 7, 30)))
+        s.quiet_start, s.quiet_end = clock(23, 0), clock(1, 0)
+        self.assertTrue(s.is_quiet(datetime(2026, 1, 1, 0, 30)))
+
+
+if __name__ == "__main__":
+    unittest.main()

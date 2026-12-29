@@ -1,0 +1,4 @@
+*
+!requirements.txt
+!artwork_sync/**
+**/__pycache__

@@ -1,0 +1,32 @@
+# Plex artwork
+
+Files artwork into Kometa's assets folder and keeps its folder names matched to
+Sonarr and Radarr.
+
+## Artwork sync (Docker)
+
+1. Create these folders, owned by the user in `PUID`/`PGID`:
+   `${DOWNLOADS}/artwork` and `${DOCKER}/artwork-sync`.
+2. Create a stack from `compose.yml`, with an `.env` based on `.env.example`.
+3. Open port 10010. It starts in report-only mode and changes nothing until
+   `REPORT_ONLY=false`.
+
+Copy zips and loose images into `artwork/tv` or `artwork/movies`. Artwork that
+clearly matches one title is filed as WebP. Anything else waits on the page.
+Folder renames are checked daily at 05:30 and always wait for approval.
+
+The page has no login, so don't expose it outside your home network.
+
+| Setting | Default | |
+|---|---|---|
+| `REPORT_ONLY` | `true` | Only `false` allows changes |
+| `SYNC_TIME` | `05:30` | Daily folder name check |
+| `QUIET_START`, `QUIET_END` | `06:25`, `07:30` | No changes while Kometa runs |
+| `KEEP_DAYS` | `30` | How long processed zips and replaced images are kept |
+| `SONARR_URL`, `RADARR_URL` | `http://sonarr:8989`, `http://radarr:7878` | |
+
+Tests: `pip install -r requirements.txt && python -m unittest discover -s tests -t .`
+
+## Shell scripts
+
+`processplex.sh` is the original version, run by hand on a Mac.
