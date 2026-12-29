@@ -96,6 +96,39 @@ sort_movies() {
   log "=== MOVIES DONE ==="
 }
 
+sort_set_archive() {
+  local zip=$1
+  local tmp f fname target moved=0 unmatched=0
+
+  tmp="$(mktemp -d)"
+  if ! unzip -q -o "$zip" -d "$tmp" -x '*.txt'; then
+    log "  FAILED to extract, leaving zip in place: $zip"
+    rm -rf "$tmp"
+    return 0
+  fi
+
+  while IFS= read -r -d '' f; do
+    fname="$(basename "$f")"
+    if [[ $fname =~ ^(.+\ \([0-9]{4}\)) ]]; then
+      target="$TV_DST/${BASH_REMATCH[1]}"
+      mkdir -p "$target"
+      mv -f "$f" "$target/$fname"
+      moved=$((moved + 1))
+    else
+      log "  No title and year in filename: $fname"
+      unmatched=$((unmatched + 1))
+    fi
+  done < <(find "$tmp" -type f -print0)
+
+  rm -rf "$tmp"
+  if [[ $moved -gt 0 && $unmatched -eq 0 ]]; then
+    rm -f "$zip"
+    log "Set archive done: $moved file(s)"
+  else
+    log "Set archive incomplete: $moved moved, $unmatched unmatched, leaving zip in place"
+  fi
+}
+
 sort_tv() {
   log "=== SORTING TV ==="
 
@@ -143,12 +176,10 @@ sort_tv() {
       continue
     fi
 
-    if [[ $base =~ ^(.+\ \([0-9]{4}\))\ ·\ Set\ #[0-9]+\ \[[^]]+\]$ ]]; then
-      dir="$TV_DST/${BASH_REMATCH[1]}"
-      mkdir -p "$dir"
-      unzip -q -o "$zip" -d "$dir" -x '*.txt'
-      rm -f "$zip"
-      log "Set archive done -> $dir"
+    # "Title (YYYY) · Set #123 [user].zip" or "Any Name Set [user].zip".
+    # The zip name may lack a year, so file each image by its own name.
+    if [[ $base =~ \ Set(\ #[0-9]+)?\ \[[^]]+\]$ ]]; then
+      sort_set_archive "$zip"
       continue
     fi
 

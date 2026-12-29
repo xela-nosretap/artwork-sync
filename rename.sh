@@ -19,12 +19,16 @@ my @rules = (
   [qr/^(.*) \((\d\d\d\d)\)$/, "poster"],
   [qr/^(.*) - Season (\d)$/, q{Season0$2}],
   [qr/^(.*) - Season (\d\d)$/, q{Season$2}],
+  [qr/^(.*) - Season (\d) - Backdrop$/, q{Season0$2_background}],
+  [qr/^(.*) - Season (\d\d) - Backdrop$/, q{Season$2_background}],
+  [qr/^(.*) - Specials - Backdrop$/, "Season00_background"],
   [qr/^(.*) - Specials/, "Season00"],
   [qr/^(.*) - [Ss](\d) [Ee](\d)$/, q{S0$2E0$3}],
   [qr/^(.*) - [Ss](\d) [Ee](\d\d)$/, q{S0$2E$3}],
   [qr/^(.*) - [Ss](\d\d) [Ee](\d)$/, q{S$2E0$3}],
   [qr/^(.*) - [Ss](\d\d) [Ee](\d\d)$/, q{S$2E$3}],
   [qr/^(.*) - Backdrop/, "background"],
+  [qr/^(.*) - Logo$/, "logo"],
   [qr/^(.*) Collection $/, "poster"],
 );
 
