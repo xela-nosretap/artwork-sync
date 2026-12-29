@@ -70,7 +70,10 @@ sort_movies() {
     fi
 
     base="$(basename "${file%.*}")"
+    # These belong in the same folder as the poster
     base="${base% - Backdrop}"
+    base="${base% - Logo}"
+    base="${base% - Thumb}"
     clean="$(echo "$base" | sed -E 's/ *\[[0-9]{4}\] *$//;s/ *Collection *$//;s/^ *//;s/ *$//')"
 
     if [[ -z "$clean" ]]; then
@@ -92,6 +95,8 @@ sort_movies() {
 
   log "=== CLEANING MOVIE SOURCE ==="
   find "$MOVIE_SRC" -name "source.txt" -delete
+  # Info file that comes inside set archives
+  find "$MOVIE_SRC" -mindepth 2 -type f \( -name "* Set.txt" -o -name "* Set #*.txt" \) -delete
   find "$MOVIE_SRC" -mindepth 1 -type d -empty -delete
   log "=== MOVIES DONE ==="
 }

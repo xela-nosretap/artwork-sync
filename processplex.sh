@@ -13,7 +13,7 @@ run_step() {
   shift
 
   log "=== START: $label ==="
-  "$@"
+  "$@" || return
   log "=== DONE: $label ==="
 }
 
@@ -45,15 +45,23 @@ require_script() {
 }
 
 SORT_SCRIPT="$SCRIPT_DIR/sortfiles.sh"
+MATCH_SCRIPT="$SCRIPT_DIR/matchfolders.sh"
 RENAME_SCRIPT="$SCRIPT_DIR/rename.sh"
 MOVE_SCRIPT="$SCRIPT_DIR/movefiles.sh"
 
 require_script "$SORT_SCRIPT"
+require_script "$MATCH_SCRIPT"
 require_script "$RENAME_SCRIPT"
 require_script "$MOVE_SCRIPT"
 
 log "=== PROCESS PLEX STARTED ==="
+# Runs first so new artwork lands in the corrected folders. A problem here
+# should not stop new artwork from being processed.
+run_step "Check Kometa folder names" "$MATCH_SCRIPT" --kometa ||
+  log "Kometa folder check had a problem, continuing"
 run_step "Sort files" "$SORT_SCRIPT"
+run_step "Match TV folder names" "$MATCH_SCRIPT"
+run_step "Match movie folder names" "$MATCH_SCRIPT" --movies
 run_step "Convert images to WebP" convert_to_webp
 run_step "Rename files" "$RENAME_SCRIPT" "$PLEX_DIR"
 run_step "Move files" "$MOVE_SCRIPT"
