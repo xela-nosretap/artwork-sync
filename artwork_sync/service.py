@@ -459,8 +459,8 @@ class Service:
         for rename_id in ids:
             self.store.run("update renames set status='dismissed' where id=?", rename_id)
 
-    def restore_dismissed(self):
-        self.store.run("update renames set status='pending' where status='dismissed'")
+    def restore_dismissed(self, kind):
+        self.store.run("update renames set status='pending' where status='dismissed' and kind=?", kind)
 
     def _rename(self, kind, source, target):
         present = self.folders(kind)

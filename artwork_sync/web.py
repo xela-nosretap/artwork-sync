@@ -10,6 +10,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from .service import Refused
 
+TABS = {"tv": "Sonarr", "movies": "Radarr"}
+
 STYLE = """
 :root{--bg:#f6f6f4;--card:#fff;--text:#22252a;--soft:#666c75;--line:#dcdeda;--accent:#17695b;--warn:#9a5700}
 @media(prefers-color-scheme:dark){:root{--bg:#17191c;--card:#202327;--text:#e7e8e9;--soft:#a0a6ad;--line:#363a40;--accent:#66c5b2;--warn:#e8ad5c}}
@@ -24,10 +26,18 @@ input[type=text]{flex:1 1 16rem;min-width:0;font:inherit;padding:.45rem .6rem;bo
 button{font:inherit;padding:.45rem .9rem;border-radius:6px;border:1px solid var(--accent);background:transparent;color:var(--accent);cursor:pointer}
 button.main{background:var(--accent);color:var(--card)}button:disabled{opacity:.45;cursor:default}
 .actions{display:flex;flex-wrap:wrap;gap:.6rem;margin:.7rem 0}:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.tabs{display:flex;gap:.3rem;border-bottom:1px solid var(--line);margin-bottom:.8rem}
+.tabs a{padding:.55rem 1rem;color:var(--soft);text-decoration:none;border-bottom:3px solid transparent;margin-bottom:-1px}
+.tabs a[aria-current]{color:var(--text);font-weight:600;border-color:var(--accent)}
+.count{display:inline-block;min-width:1.7rem;padding:0 .45rem;margin-left:.3rem;border-radius:1rem;background:var(--line);color:var(--text);font-size:.85rem;text-align:center}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.renames{margin-top:.6rem}.pair,.head{display:grid;grid-template-columns:1.2rem 1fr 1fr;gap:.1rem 1rem}.pair{cursor:pointer}
+.head{font-weight:600;font-size:.9rem;color:var(--soft)}.note{grid-column:2/-1}.tag{display:none;color:var(--soft);font-size:.8rem}
+@media(max-width:40rem){.head{display:none}.pair{grid-template-columns:1.2rem 1fr;gap:.4rem .8rem}.pair>span{grid-column:2}.tag{display:block}.renames li:nth-child(2){border:0}}
 """
 
 
-def render(service, token, message=""):
+def render(service, token, message="", tab="tv"):
     s, e = service.s, escape
     hidden = f'<input type="hidden" name="token" value="{token}">'
     locked = " disabled" if s.report_only else ""
@@ -43,26 +53,39 @@ def render(service, token, message=""):
     for problem in service.problems.values():
         out.append(f'<p class="notice warn">{e(problem)}</p>')
 
+    app = TABS[tab]
+    counts = {kind: service.store.one(
+        "select count(*) n from renames where status='pending' and kind=?", kind)["n"] for kind in TABS}
+    out.append("<h2>Folder renames</h2><nav class=tabs aria-label='Folder renames'>")
+    for kind, name in TABS.items():
+        current = " aria-current=page" if kind == tab else ""
+        out.append(f'<a href="/?tab={kind}"{current}>{name} <span class=count>{counts[kind]}'
+                   '<span class=sr> to rename</span></span></a>')
+    out.append("</nav>")
+    hidden += f'<input type="hidden" name="tab" value="{tab}">'
     rows = service.store.all(
-        "select * from renames where status='pending' order by certain desc, kind desc, source")
-    out.append(f"<h2>Folder renames ({len(rows)})</h2>")
+        "select * from renames where status='pending' and kind=? order by certain desc, source", tab)
     if rows:
-        out.append(f'<form method=post action=/renames>{hidden}<ul>')
+        out.append(f"<p class=soft>Only the Kometa folder is renamed. Nothing changes in {app}.</p>"
+                   f"<form method=post action=/renames>{hidden}<ul class=renames>"
+                   f"<li class=head aria-hidden=true><span></span><span>Kometa folder now</span>"
+                   f"<span>{app} folder (new name)</span></li>")
         for r in rows:
             checked = " checked" if r["certain"] else ""
             style = "soft" if r["certain"] else "soft warn"
             note = r["reason"] if r["certain"] else r["reason"] + ". Check before ticking."
             out.append(
-                f'<li><label class=row><input type=checkbox name=id value={r["id"]}{checked}>'
-                f'<span>{e(r["source"])}<br>&rarr; <b>{e(r["target"])}</b><br>'
-                f'<span class="{style}">{"TV" if r["kind"] == "tv" else "Movie"}: {e(note)}</span>'
-                '</span></label></li>')
+                f'<li><label class=pair><input type=checkbox name=id value={r["id"]}{checked}>'
+                f'<span><span class=tag>Kometa folder now</span>{e(r["source"])}</span>'
+                f'<span><span class=tag>{app} folder (new name)</span><b>{e(r["target"])}</b></span>'
+                f'<span class="note {style}">{e(note[:1].upper() + note[1:])}</span></label></li>')
         out.append(f'</ul><div class=actions><button class=main name=action value=approve{locked}>'
-                   'Rename ticked folders</button><button name=action value=dismiss>'
+                   'Rename ticked Kometa folders</button><button name=action value=dismiss>'
                    'Hide ticked</button></div></form>')
     else:
-        out.append("<p class=soft>No folders need renaming.</p>")
-    hidden_count = service.store.one("select count(*) n from renames where status='dismissed'")["n"]
+        out.append(f"<p class=soft>No Kometa folders need renaming to match {app}.</p>")
+    hidden_count = service.store.one(
+        "select count(*) n from renames where status='dismissed' and kind=?", tab)["n"]
     out.append(f'<form method=post action=/sync class=actions>{hidden}<button name=action value=check>'
                'Check names now</button>')
     if hidden_count:
@@ -122,8 +145,10 @@ def make_server(service, port, host=""):
                 return self._send(200, b"ok", "text/plain")
             if url.path != "/":
                 return self._send(404, b"Not found", "text/plain")
-            message = parse_qs(url.query).get("message", [""])[0][:500]
-            self._send(200, render(service, token, message))
+            query = parse_qs(url.query)
+            tab = query.get("tab", [""])[0]
+            message = query.get("message", [""])[0][:500]
+            self._send(200, render(service, token, message, tab if tab in TABS else "tv"))
 
         def do_POST(self):
             length = int(self.headers.get("Content-Length") or 0)
@@ -141,7 +166,8 @@ def make_server(service, port, host=""):
                 logging.exception("Request failed")
                 message = f"Something went wrong: {error}"
             self.send_response(303)
-            self.send_header("Location", "/?" + urlencode({"message": message}))
+            self.send_header("Location", "/?" + urlencode(
+                {"tab": first("tab") if first("tab") in TABS else "tv", "message": message}))
             self.send_header("Content-Length", "0")
             self.end_headers()
 
@@ -166,7 +192,7 @@ def make_server(service, port, host=""):
                     return "Artwork discarded."
             if path == "/sync":
                 if action == "restore":
-                    service.restore_dismissed()
+                    service.restore_dismissed(first("tab"))
                 service.sync()
                 return "Folder names checked."
             raise ValueError("Unknown action")

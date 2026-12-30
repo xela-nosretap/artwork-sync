@@ -285,7 +285,9 @@ class Sync(Base):
         self.service.dismiss([r["id"] for r in self.service.store.all("select id from renames")])
         self.service.sync()
         self.assertEqual(self.pending(), set())
-        self.service.restore_dismissed()
+        self.service.restore_dismissed("movies")
+        self.assertEqual(self.pending(), set())
+        self.service.restore_dismissed("tv")
         self.assertEqual(len(self.pending()), 1)
 
     def test_api_failure_keeps_list(self):
@@ -318,6 +320,7 @@ class ReportOnly(Base):
 class Web(Base):
     def test_page(self):
         self.asset("tv/I AM A KILLER (2018)/poster.webp")
+        self.asset("movies/It (2017)/poster.webp")
         (self.s.incoming / "movies/<b>X & Y (2022).png").write_bytes(picture())
         self.service.sync(); self.poll()
         server = make_server(self.service, 0, "127.0.0.1")
@@ -329,7 +332,16 @@ class Web(Base):
         self.assertIn("I Am a Killer (2018)", page)
         self.assertIn("&lt;b&gt;X &amp; Y", page)
         self.assertNotIn("<b>X &", page)
-        row = self.service.store.one("select id from renames")["id"]
+        self.assertIn("Sonarr <span class=count>1<", page)
+        self.assertIn("Radarr <span class=count>1<", page)
+        self.assertNotIn("<b>IT (2017)</b>", page)
+        movies = get("/?tab=movies")
+        self.assertIn("<b>IT (2017)</b>", movies)
+        self.assertNotIn("I AM A KILLER (2018)</span>", movies)
+        self.assertIn("Kometa folder now", movies)
+        self.assertIn("Radarr folder (new name)", movies)
+        self.assertIn("Sonarr folder (new name)", get("/?tab=other"))
+        row = self.service.store.one("select id from renames where kind='tv'")["id"]
 
         def post(token):
             body = urllib.parse.urlencode({"token": token, "id": row, "action": "approve"}).encode()

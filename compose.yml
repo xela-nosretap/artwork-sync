@@ -14,6 +14,6 @@ services:
       - 10010:8080
     restart: unless-stopped
     volumes:
-      - ${DOWNLOADS}/artwork:/incoming
+      - ${DOCKER}/kometa/incoming:/incoming
       - ${DOCKER}/kometa/config/assets:/assets
       - ${DOCKER}/artwork-sync:/data

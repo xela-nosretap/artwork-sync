@@ -6,12 +6,12 @@ Sonarr and Radarr.
 ## Artwork sync (Docker)
 
 1. Create these folders, owned by the user in `PUID`/`PGID`:
-   `${DOWNLOADS}/artwork` and `${DOCKER}/artwork-sync`.
+   `${DOCKER}/kometa/incoming` and `${DOCKER}/artwork-sync`.
 2. Create a stack from `compose.yml`, with an `.env` based on `.env.example`.
 3. Open port 10010. It starts in report-only mode and changes nothing until
    `REPORT_ONLY=false`.
 
-Copy zips and loose images into `artwork/tv` or `artwork/movies`. Artwork that
+Copy zips and loose images into `kometa/incoming/tv` or `kometa/incoming/movies`. Artwork that
 clearly matches one title is filed as WebP. Anything else waits on the page.
 Folder renames are checked daily at 05:30 and always wait for approval.
 
