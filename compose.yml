@@ -5,7 +5,7 @@ networks:
 services:
   artwork-sync:
     container_name: artwork-sync
-    image: ghcr.io/xela-nosretap/plex-images:latest
+    image: ghcr.io/xela-nosretap/artwork-sync:latest
     user: "${PUID}:${PGID}"
     env_file: .env
     networks:
