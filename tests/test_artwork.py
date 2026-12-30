@@ -10,6 +10,7 @@ import urllib.request
 import zipfile
 from datetime import datetime, time as clock
 from pathlib import Path
+from unittest import mock
 
 from PIL import Image
 
@@ -54,6 +55,7 @@ class Names(unittest.TestCase):
             "High Potential (2024) - S1 E2": ("High Potential", 2024, "S01E02"),
             "One Piece (1999) - S01 E100": ("One Piece", 1999, "S01E100"),
             "America in Color (2017) - Logo": ("America in Color", 2017, "logo"),
+            "I Play Rocky (2026) - Square Art": ("I Play Rocky", 2026, "square_art"),
             "Avengers - Endgame (2019)": ("Avengers - Endgame", 2019, "poster"),
             "The Avengers Collection": ("The Avengers", None, "poster"),
             "The Avengers Collection - Backdrop": ("The Avengers", None, "background"),
@@ -169,6 +171,16 @@ class Intake(Base):
         self.assertEqual(self.tree(), [])
         self.s.settle_seconds = 0
         self.poll()
+        self.assertEqual(self.tree(), ["tv/Shameless (2004)/poster.webp"])
+
+    def test_startup_scan(self):
+        self.s.settle_seconds = 60
+        (self.s.incoming / "tv" / "Shameless (2004).png").write_bytes(picture())
+        self.service.process_incoming(startup=True)
+        self.assertEqual(self.tree(), [])  # may still be copying
+        restarted = Service(self.s, lambda kind, s: self.libs[kind])
+        with mock.patch("artwork_sync.service.time.time", return_value=time.time() + 61):
+            restarted.process_incoming(startup=True)
         self.assertEqual(self.tree(), ["tv/Shameless (2004)/poster.webp"])
 
     def test_bad_files_are_kept(self):

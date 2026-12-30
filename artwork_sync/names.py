@@ -58,7 +58,8 @@ def _role(text: str) -> tuple[str | None, bool]:
     text = text.strip()
     if not text:
         return "poster", False
-    simple = {"backdrop": "background", "background": "background", "logo": "logo"}
+    simple = {"backdrop": "background", "background": "background", "logo": "logo",
+              "square art": "square_art"}
     if text.lower() in simple:
         return simple[text.lower()], False
     if text.lower() == "thumb":
@@ -93,7 +94,7 @@ def parse_artwork(stem: str) -> Artwork:
         return Artwork(m["title"], None, role, ignored)
 
     # No year and not called a collection: only split off a known ending.
-    m = re.match(r"^(?P<title>.+?) - (?P<rest>(?:Backdrop|Logo|Thumb|Season \d+|Specials|S\d+ ?E\d+).*)$", stem, re.I)
+    m = re.match(r"^(?P<title>.+?) - (?P<rest>(?:Backdrop|Logo|Square Art|Thumb|Season \d+|Specials|S\d+ ?E\d+).*)$", stem, re.I)
     if m:
         role, ignored = _role(m["rest"])
         return Artwork(m["title"], None, role, ignored)

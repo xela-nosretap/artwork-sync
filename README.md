@@ -12,7 +12,8 @@ Sonarr and Radarr.
    `REPORT_ONLY=false`.
 
 Copy zips and loose images into `kometa/incoming/tv` or `kometa/incoming/movies`. Artwork that
-clearly matches one title is filed as WebP. Anything else waits on the page.
+clearly matches one title is filed as WebP. Files already there are picked up when
+the container starts. Anything else waits on the page.
 Folder renames are checked daily at 05:30 and always wait for approval.
 
 The page has no login, so don't expose it outside your home network.

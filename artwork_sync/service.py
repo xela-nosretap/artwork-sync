@@ -76,8 +76,12 @@ class Service:
 
     # -- new artwork ------------------------------------------------------
 
-    def ready_files(self, kind):
-        """Files that have stopped changing since an earlier look."""
+    def ready_files(self, kind, startup=False):
+        """Files that have stopped changing since an earlier look.
+
+        At startup there was no earlier look, so go by when the disk last saw
+        a change. Copying keeps a file's modified time but not its ctime.
+        """
         root = self.s.incoming / kind
         ready, present = [], set()
         for path in sorted(root.rglob("*")):
@@ -90,6 +94,8 @@ class Service:
             previous = self._seen.get(path)
             if not previous or previous[0] != signature:
                 self._seen[path] = (signature, time.monotonic())
+                if startup and stat.st_size and time.time() - stat.st_ctime >= self.s.settle_seconds:
+                    ready.append((path, signature))
             elif stat.st_size and time.monotonic() - previous[1] >= self.s.settle_seconds:
                 ready.append((path, signature))
         for path in [p for p in self._seen if root in p.parents and p not in present]:
@@ -97,11 +103,11 @@ class Service:
             self._reported.pop(path, None)
         return ready
 
-    def process_incoming(self):
+    def process_incoming(self, startup=False):
         with self.lock:
             for kind in KINDS:
                 # A file already reported on is left until it changes.
-                ready = [(p, sig) for p, sig in self.ready_files(kind)
+                ready = [(p, sig) for p, sig in self.ready_files(kind, startup)
                          if self._reported.get(p) != sig]
                 if not ready:
                     continue

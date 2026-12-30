@@ -33,6 +33,10 @@ def main():
     service.sync()
     now = settings.now()
     synced = now.date() if now.time() >= settings.sync_time else None
+    try:
+        service.process_incoming(startup=True)
+    except Exception:
+        logging.exception("Could not scan incoming, trying again shortly")
     while not stop.wait(settings.poll_seconds):
         try:
             now = settings.now()
