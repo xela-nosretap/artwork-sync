@@ -1,5 +1,8 @@
 import io
+import json
 import os
+import socket
+import struct
 import tempfile
 import threading
 import time
@@ -16,6 +19,7 @@ from PIL import Image
 
 from artwork_sync import library, names
 from artwork_sync.config import Settings
+from artwork_sync.jobs import Jobs
 from artwork_sync.library import Item, Library
 from artwork_sync.service import Refused, Service
 from artwork_sync.web import make_server
@@ -363,8 +367,72 @@ class Web(Base):
         self.assertEqual(error.exception.code, 403)
         error.exception.close()
         self.assertIn("I AM A KILLER (2018)", self.service.folders("tv"))
-        self.assertIn("Renamed 1 folder(s).", post(page.split('name="token" value="')[1].split('"')[0]))
+
+        # While other work holds the lock, a click must still come straight back.
+        token = page.split('name="token" value="')[1].split('"')[0]
+        status = lambda: json.loads(get("/status"))
+        self.assertFalse(status()["busy"])
+        with urllib.request.urlopen(base + "/") as reply:
+            nonce = reply.read().decode().split("<script nonce=")[1].split(">")[0]
+            self.assertIn(f"script-src 'nonce-{nonce}'", reply.headers["Content-Security-Policy"])
+
+        # A caller that gives up isn't an error.
+        with mock.patch("sys.stderr", io.StringIO()) as noise:
+            caller = socket.create_connection(("127.0.0.1", server.server_port))
+            caller.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            caller.sendall(b"GET /health HT")
+            caller.close()
+            time.sleep(.2)
+            self.assertEqual(noise.getvalue(), "")
+        release, held = threading.Event(), threading.Event()
+
+        def hold():
+            with self.service._doing("Processing big.zip"):
+                held.set(); release.wait(10)
+        threading.Thread(target=hold, daemon=True).start()
+        held.wait(5)
+        self.addCleanup(release.set)
+        started = time.monotonic()
+        waiting = post(token)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertIn("Processing big.zip", waiting)
+        self.assertIn("Waiting to be renamed", waiting)
+        self.assertIn("already waiting", post(token))
+        self.assertTrue(status()["busy"])
+        self.assertIn("I AM A KILLER (2018)", self.service.folders("tv"))
+        release.set()
+        for _ in range(100):
+            if not status()["busy"]:
+                break
+            time.sleep(.05)
+        self.assertIn("Renamed 1 folder(s).", get("/?tab=tv&job=1"))
         self.assertIn("I Am a Killer (2018)", self.service.folders("tv"))
+
+
+class Background(unittest.TestCase):
+    def test_failures_and_stop(self):
+        jobs = Jobs()
+
+        def refuse():
+            raise Refused("Not now")
+        with self.assertLogs(level="ERROR"):
+            first, second = jobs.add("a", refuse), jobs.add("b", lambda: 1 / 0)
+            third = jobs.add("c", lambda: "fine")
+            for _ in range(100):
+                if not jobs.unfinished():
+                    break
+                time.sleep(.02)
+        self.assertEqual((first.message, third.message), ("Not now", "fine"))
+        self.assertIn("Something went wrong", second.message)
+
+        go, began = threading.Event(), threading.Event()
+        current = jobs.add("d", lambda: (began.set(), go.wait(5), "finished")[-1])
+        dropped = jobs.add("e", lambda: "should not run")
+        self.assertIs(jobs.add("e", lambda: "twice"), dropped)
+        began.wait(5)
+        threading.Timer(.1, go.set).start()
+        jobs.stop(5)
+        self.assertEqual((current.message, dropped.state), ("finished", "waiting"))
 
 
 class Config(unittest.TestCase):

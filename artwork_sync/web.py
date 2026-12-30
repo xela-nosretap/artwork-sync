@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import hmac
+import json
 import logging
 import secrets
+import sys
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from .jobs import Jobs
 from .service import Refused
 
 TABS = {"tv": "Sonarr", "movies": "Radarr"}
@@ -37,7 +40,40 @@ button.main{background:var(--accent);color:var(--card)}button:disabled{opacity:.
 """
 
 
-def render(service, token, message="", tab="tv"):
+# Follows background work without reloading over ticks or typing.
+SCRIPT = """
+const box=document.getElementById('working');let touched=false;
+addEventListener('input',()=>touched=true);
+async function look(){
+  try{
+    const r=await fetch('/status',{cache:'no-store'});
+    if(r.ok){
+      const s=await r.json();
+      if(s.busy){box.textContent=s.text}
+      else if(!touched){location.reload();return}
+      else{
+        const a=document.createElement('a');a.href=location.href;a.textContent='Reload to see the result';
+        box.replaceChildren('Finished. ',a);return
+      }
+    }
+  }catch(e){}
+  setTimeout(look,1500)
+}
+if(box.dataset.busy)setTimeout(look,1000);
+"""
+
+
+def status(service, jobs):
+    """Return a line describing current work, or an empty string."""
+    unfinished = jobs.unfinished()
+    text = service.activity or (unfinished[0].label if unfinished else "")
+    if not text:
+        return ""
+    waiting = sum(j.state == "waiting" for j in unfinished)
+    return f"{text}\u2026" + (f" ({waiting} more waiting)" if waiting else "")
+
+
+def render(service, token, jobs, message="", tab="tv", nonce=""):
     s, e = service.s, escape
     hidden = f'<input type="hidden" name="token" value="{token}">'
     locked = " disabled" if s.report_only else ""
@@ -45,6 +81,8 @@ def render(service, token, message="", tab="tv"):
            '<meta name=viewport content="width=device-width,initial-scale=1">'
            f"<title>Artwork sync</title><style>{STYLE}</style><main><h1>Artwork sync</h1>"
            f'<p class=soft>Folder names last checked: {e(service.last_sync or "not yet")}</p>']
+    working, busy_items = status(service, jobs), jobs.locked_items()
+    out.append(f'<p id=working class=notice role=status{" data-busy=1" if working else " hidden"}>{e(working)}</p>')
     if message:
         out.append(f'<p class=notice role=status>{e(message)}</p>')
     if s.report_only:
@@ -67,13 +105,16 @@ def render(service, token, message="", tab="tv"):
         "select * from renames where status='pending' and kind=? order by certain desc, source", tab)
     if rows:
         out.append(f"<p class=soft>Only the Kometa folder is renamed. Nothing changes in {app}.</p>"
-                   f"<form method=post action=/renames>{hidden}<ul class=renames>"
+                   f"<form method=post action=/renames autocomplete=off>{hidden}<ul class=renames>"
                    f"<li class=head aria-hidden=true><span></span><span>Kometa folder now</span>"
                    f"<span>{app} folder (new name)</span></li>")
         for r in rows:
-            checked = " checked" if r["certain"] else ""
+            queued = ("rename", r["id"]) in busy_items
+            checked = " disabled" if queued else " checked" if r["certain"] else ""
             style = "soft" if r["certain"] else "soft warn"
             note = r["reason"] if r["certain"] else r["reason"] + ". Check before ticking."
+            if queued:
+                style, note = "soft", "Waiting to be renamed"
             out.append(
                 f'<li><label class=pair><input type=checkbox name=id value={r["id"]}{checked}>'
                 f'<span><span class=tag>Kometa folder now</span>{e(r["source"])}</span>'
@@ -97,17 +138,18 @@ def render(service, token, message="", tab="tv"):
     if reviews:
         out.append("<ul>")
         for r in reviews:
+            off = " disabled" if ("review", r["id"]) in busy_items else ""
             files = service.store.all("select role from review_files where review=? order by role", r["id"])
             title = f'{r["title"]} ({r["year"]})' if r["year"] else f'{r["title"]} collection'
             out.append(
                 f'<li><b>{e(title)}</b><p class="soft warn">{"TV" if r["kind"] == "tv" else "Movies"}: '
                 f'{e(r["reason"])}</p><p class=soft>{len(files)} image(s): '
                 f'{e(service._summary([f["role"] for f in files]))}</p>'
-                f'<form method=post action=/reviews class=actions>{hidden}<input type=hidden name=id value={r["id"]}>'
+                f'<form method=post action=/reviews class=actions autocomplete=off>{hidden}<input type=hidden name=id value={r["id"]}>'
                 f'<input type=text name=folder aria-label="Folder name for {e(title, quote=True)}" '
                 f'placeholder="Folder name" value="{e(r["suggestion"], quote=True)}">'
-                f'<button class=main name=action value=file{locked}>Put in this folder</button>'
-                '<button name=action value=dismiss formnovalidate>Discard</button></form></li>')
+                f'<button class=main name=action value=file{off or locked}>Put in this folder</button>'
+                f'<button name=action value=dismiss formnovalidate{off}>Discard</button></form></li>')
         out.append("</ul><p class=soft>Artwork for a title you add to Sonarr or Radarr later is "
                    "filed automatically.</p>")
     else:
@@ -117,25 +159,27 @@ def render(service, token, message="", tab="tv"):
     for r in service.store.all("select * from log order by id desc limit 100"):
         style = ' class=warn' if r["level"] == "warning" else ""
         out.append(f'<li><span class=soft>{e(r["at"])}</span><br><span{style}>{e(r["message"])}</span></li>')
-    out.append("</ul></main></html>")
+    out.append(f"</ul></main><script nonce={nonce}>{SCRIPT}</script></html>")
     return "".join(out).encode()
 
 
-def make_server(service, port, host=""):
+def make_server(service, port, host="", jobs=None):
+    jobs = jobs or Jobs()
     token = secrets.token_urlsafe(24)  # stops other websites submitting the forms
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             logging.getLogger("web").debug(fmt, *args)
 
-        def _send(self, status, body, kind="text/html; charset=utf-8"):
+        def _send(self, status, body, kind="text/html; charset=utf-8", nonce=""):
             self.send_response(status)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Content-Security-Policy",
-                             "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'")
+                             "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+                             "connect-src 'self'" + (f"; script-src 'nonce-{nonce}'" if nonce else ""))
             self.end_headers()
             self.wfile.write(body)
 
@@ -143,12 +187,22 @@ def make_server(service, port, host=""):
             url = urlsplit(self.path)
             if url.path == "/health":
                 return self._send(200, b"ok", "text/plain")
+            if url.path == "/status":
+                text = status(service, jobs)
+                return self._send(200, json.dumps({"busy": bool(text), "text": text}).encode(),
+                                  "application/json")
             if url.path != "/":
                 return self._send(404, b"Not found", "text/plain")
             query = parse_qs(url.query)
             tab = query.get("tab", [""])[0]
             message = query.get("message", [""])[0][:500]
-            self._send(200, render(service, token, message, tab if tab in TABS else "tv"))
+            job = query.get("job", [""])[0]
+            job = jobs.get(int(job)) if job.isascii() and job.isdigit() else None
+            if job:
+                message = job.message
+            nonce = secrets.token_urlsafe(16)
+            self._send(200, render(service, token, jobs, message, tab if tab in TABS else "tv", nonce),
+                       nonce=nonce)
 
         def do_POST(self):
             length = int(self.headers.get("Content-Length") or 0)
@@ -158,43 +212,73 @@ def make_server(service, port, host=""):
             first = lambda name: form.get(name, [""])[0]
             if not hmac.compare_digest(first("token").encode(), token.encode()):
                 return self._send(403, b"This page is out of date. Go back and reload it.", "text/plain")
+            answer = {"tab": first("tab") if first("tab") in TABS else "tv"}
             try:
-                message = self._act(urlsplit(self.path).path, first, form)
+                result = self._act(urlsplit(self.path).path, first, form)
             except (Refused, ValueError) as error:
-                message = str(error)
+                result = str(error)
             except Exception as error:
                 logging.exception("Request failed")
-                message = f"Something went wrong: {error}"
+                result = f"Something went wrong: {error}"
+            answer.update({"message": result} if isinstance(result, str) else {"job": result.id})
             self.send_response(303)
-            self.send_header("Location", "/?" + urlencode(
-                {"tab": first("tab") if first("tab") in TABS else "tv", "message": message}))
+            self.send_header("Location", "/?" + urlencode(answer))
             self.send_header("Content-Length", "0")
             self.end_headers()
 
         def _act(self, path, first, form):
+            """Do quick things now and queue the rest; returns a message or a job."""
             action = first("action")
             if path == "/renames":
                 ids = [int(i) for i in form.get("id", [])]
                 if not ids:
                     return "Tick at least one folder first."
+                ids = [i for i in ids if ("rename", i) not in jobs.locked_items()]
+                if not ids:
+                    return "Those folders are already waiting to be renamed."
                 if action == "approve":
-                    count, messages = service.approve(ids)
-                    return " ".join([f"Renamed {count} folder(s)."] + messages[:3])
+                    service.check_can_write()
+
+                    def rename():
+                        count, messages = service.approve(ids)
+                        return " ".join([f"Renamed {count} folder(s)."] + messages[:3])
+                    return jobs.add("Renaming folders", rename, [("rename", i) for i in ids])
                 if action == "dismiss":
                     service.dismiss(ids)
                     return f"Hid {len(ids)} rename(s)."
             if path == "/reviews":
+                review, folder = int(first("id")), first("folder")
+                item = ("review", review)
+                if item in jobs.locked_items():
+                    return "That artwork is already being dealt with."
                 if action == "file":
-                    service.file_review(int(first("id")), first("folder"))
-                    return "Artwork filed."
+                    service.check_can_write()
+
+                    def file():
+                        service.file_review(review, folder)
+                        return "Artwork filed."
+                    return jobs.add("Filing artwork", file, [item])
                 if action == "dismiss":
-                    service.dismiss_review(int(first("id")))
-                    return "Artwork discarded."
+                    def discard():
+                        service.dismiss_review(review)
+                        return "Artwork discarded."
+                    return jobs.add("Discarding artwork", discard, [item])
             if path == "/sync":
                 if action == "restore":
                     service.restore_dismissed(first("tab"))
-                service.sync()
-                return "Folder names checked."
+
+                def check():
+                    service.sync()
+                    return "Folder names checked."
+                return jobs.add("Checking folder names", check)
             raise ValueError("Unknown action")
 
-    return ThreadingHTTPServer((host, port), Handler)
+    class Server(ThreadingHTTPServer):
+        def handle_error(self, request, client_address):
+            # The browser or health check stopped waiting; nothing is wrong here.
+            if isinstance(sys.exc_info()[1], ConnectionError):
+                logging.getLogger("web").debug("%s hung up", client_address[0])
+            else:
+                super().handle_error(request, client_address)
+
+    return Server((host, port), Handler)

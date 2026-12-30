@@ -9,6 +9,7 @@ import shutil
 import threading
 import time
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from PIL import Image, ImageOps
@@ -45,6 +46,7 @@ class Service:
         self._reported = {}
         self.last_sync = ""
         self.problems = {}
+        self.activity = ""  # what is happening now, for the page
 
     # -- helpers ----------------------------------------------------------
 
@@ -53,6 +55,16 @@ class Service:
         self.store.run("insert into log (at,level,message) values (?,?,?)",
                        self.s.now().strftime("%Y-%m-%d %H:%M:%S"), level, message)
         self.store.run("delete from log where id <= (select max(id) from log) - 5000")
+
+    @contextmanager
+    def _doing(self, text):
+        """Hold the lock for some work and say what it is."""
+        with self.lock:
+            before, self.activity = self.activity, text
+            try:
+                yield
+            finally:
+                self.activity = before
 
     def library(self, kind, fresh=False):
         cached = self._libraries.get(kind)
@@ -68,7 +80,7 @@ class Service:
             return {names.nfc(e.name): e.name for e in entries
                     if not e.name.startswith((".", "@")) and e.is_dir()}
 
-    def _check_can_write(self):
+    def check_can_write(self):
         if self.s.report_only:
             raise Refused("Report-only mode is on, so nothing can be changed.")
         if self.s.is_quiet():
@@ -121,7 +133,8 @@ class Service:
                 self.problems.pop(kind, None)
                 for path, signature in ready:
                     try:
-                        done = self._process_file(kind, path, lib)
+                        with self._doing(f"Processing {path.name}"):
+                            done = self._process_file(kind, path, lib)
                     except Exception as error:
                         self.log(f"Could not process {path.name}: {error}", "warning")
                         done = False
@@ -322,8 +335,8 @@ class Service:
                        review, art.role, str(path.relative_to(self.review_dir)))
 
     def file_review(self, review_id, folder):
-        with self.lock:
-            self._check_can_write()
+        with self._doing("Filing artwork"):
+            self.check_can_write()
             review = self.store.one("select * from reviews where id=?", review_id)
             if not review:
                 raise Refused("That artwork has already been dealt with.")
@@ -368,7 +381,7 @@ class Service:
 
     def sync(self):
         """Compare asset folders with the library and list proposed renames."""
-        with self.lock:
+        with self._doing("Checking folder names"):
             for kind in KINDS:
                 try:
                     lib = self.library(kind, fresh=True)
@@ -437,10 +450,11 @@ class Service:
 
     def approve(self, ids):
         """Rename the chosen folders; returns (renamed, messages)."""
-        with self.lock:
-            self._check_can_write()
+        with self._doing("Renaming folders"):
+            self.check_can_write()
             renamed, messages = 0, []
-            for rename_id in ids:
+            for number, rename_id in enumerate(ids, 1):
+                self.activity = f"Renaming folder {number} of {len(ids)}"
                 row = self.store.one(
                     "select * from renames where id=? and status='pending'", rename_id)
                 if not row:

@@ -6,6 +6,7 @@ import sys
 import threading
 
 from .config import Settings
+from .jobs import Jobs
 from .service import KINDS, Service
 from .web import make_server
 
@@ -23,7 +24,8 @@ def main():
         (settings.incoming / kind).mkdir(parents=True, exist_ok=True)
 
     service = Service(settings)
-    server = make_server(service, settings.port)
+    jobs = Jobs()
+    server = make_server(service, settings.port, jobs=jobs)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -47,6 +49,7 @@ def main():
         except Exception:
             logging.exception("Unexpected problem, trying again shortly")
     server.shutdown()
+    jobs.stop(timeout=8)  # Docker allows 10 seconds before killing the app
 
 
 if __name__ == "__main__":

@@ -8,6 +8,6 @@ COPY artwork_sync ./artwork_sync
 
 USER 1000:1000
 EXPOSE 8080
-HEALTHCHECK --interval=60s --timeout=5s --start-period=60s \
-  CMD ["python", "-c", "import os,urllib.request as u; u.urlopen('http://127.0.0.1:'+os.getenv('PORT','8080')+'/health', timeout=4)"]
+HEALTHCHECK --interval=60s --timeout=20s --start-period=60s \
+  CMD ["python", "-c", "import os,urllib.request as u; u.urlopen('http://127.0.0.1:'+os.getenv('PORT','8080')+'/health', timeout=15)"]
 CMD ["python", "-m", "artwork_sync"]
