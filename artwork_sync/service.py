@@ -230,6 +230,10 @@ class Service:
     def _label(art):
         return f"{art.title} ({art.year})" if art.year else f"{art.title} collection"
 
+    @staticmethod
+    def _label_row(review):
+        return f"{review['title']} ({review['year']})" if review["year"] else f"{review['title']} collection"
+
     def destination(self, kind, art, lib):
         """Return (folder, reason, suggestion); folder is None when unsure."""
         present = self.folders(kind)

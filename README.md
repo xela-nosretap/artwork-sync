@@ -25,6 +25,10 @@ The page has no login, so don't expose it outside your home network.
 | `QUIET_START`, `QUIET_END` | `06:25`, `07:30` | No changes while Kometa runs |
 | `KEEP_DAYS` | `30` | How long processed zips and replaced images are kept |
 | `SONARR_URL`, `RADARR_URL` | `http://sonarr:8989`, `http://radarr:7878` | |
+| `APPRISE_URL` | | Turns on a daily reminder, for example `http://apprise:8000/notify/KEY` |
+| `APPRISE_TAG` | | Only notify services with this tag |
+| `NOTIFY_TIME` | `09:00` | When the reminder is sent, if artwork needs a folder name |
+| `PAGE_URL` | | Address of this page, added to the reminder |
 
 Tests: `pip install -r requirements.txt && python -m unittest discover -s tests -t .`
 

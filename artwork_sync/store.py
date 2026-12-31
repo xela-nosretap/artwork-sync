@@ -18,6 +18,7 @@ create table if not exists review_files (
   review integer, role text, path text, primary key (review, role));
 create table if not exists log (
   id integer primary key, at text, level text, message text);
+create table if not exists state (name text primary key, value text);
 """
 
 
@@ -40,6 +41,13 @@ class Store:
     def run(self, sql, *args):
         with self._lock, self._db:
             return self._db.execute(sql, args).lastrowid
+
+    def state(self, name):
+        row = self.one("select value from state where name=?", name)
+        return row["value"] if row else ""
+
+    def set_state(self, name, value):
+        self.run("insert or replace into state values (?,?)", name, value)
 
     def replace_pending(self, kind, proposals):
         """Swap in a fresh list, leaving dismissed proposals dismissed."""

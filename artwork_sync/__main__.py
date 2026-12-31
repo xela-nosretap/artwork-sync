@@ -7,6 +7,7 @@ import threading
 
 from .config import Settings
 from .jobs import Jobs
+from .notify import Reminder
 from .service import KINDS, Service
 from .web import make_server
 
@@ -25,6 +26,7 @@ def main():
 
     service = Service(settings)
     jobs = Jobs()
+    reminder = Reminder(service)
     server = make_server(service, settings.port, jobs=jobs)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     stop = threading.Event()
@@ -48,6 +50,10 @@ def main():
             service.process_incoming()
         except Exception:
             logging.exception("Unexpected problem, trying again shortly")
+        try:
+            reminder.check()
+        except Exception:
+            logging.exception("Could not check for reminders, trying again shortly")
     server.shutdown()
     jobs.stop(timeout=8)  # Docker allows 10 seconds before killing the app
 

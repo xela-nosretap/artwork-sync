@@ -13,6 +13,7 @@ import urllib.request
 import zipfile
 from datetime import datetime, time as clock
 from html import unescape
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -22,6 +23,7 @@ from artwork_sync import library, names
 from artwork_sync.config import Settings
 from artwork_sync.jobs import Jobs
 from artwork_sync.library import Item, Library
+from artwork_sync.notify import Reminder, Unsure, send
 from artwork_sync.service import Refused, Service
 from artwork_sync.web import make_server, render
 
@@ -451,6 +453,93 @@ class Web(Base):
         self.assertNotIn("newest", render(self.service, "t", Jobs()).decode())
 
 
+class Reminders(Base):
+    def setUp(self):
+        super().setUp()
+        self.s.apprise_url, self.s.page_url = "http://apprise/notify/secret", "http://page"
+        self.at(8)
+        self.sent = []
+
+    def at(self, hour, day=1):
+        self.s.now = lambda: datetime(2026, 1, day, hour, 0)
+
+    def hold(self, count=1):
+        for n in range(count):
+            self.service.store.run("insert into reviews (kind,title,title_key,year,reason) values (?,?,?,?,?)",
+                                   "movies", f"Film {n:02}", f"film{n}", 2000, "not in the library")
+
+    def reminder(self):
+        return Reminder(self.service, lambda *a: self.sent.append(a))
+
+    def test_once_a_day(self):
+        self.hold(12)
+        self.reminder().check()
+        self.assertEqual(self.sent, [])  # too early
+        self.at(9)
+        self.reminder().check()
+        self.reminder().check()  # as after a restart
+        self.assertEqual(len(self.sent), 1)
+        _, title, body, _ = self.sent[0]
+        self.assertIn("12 items need", title)
+        self.assertIn("Film 09 (2000): not in the library\n- and 2 more", body)
+        self.assertTrue(body.endswith("http://page"))
+        self.at(9, day=2)
+        self.reminder().check()
+        self.assertEqual(len(self.sent), 2)
+
+    def test_nothing_waiting_or_off(self):
+        self.at(9)
+        self.reminder().check()
+        self.at(9, day=2)
+        self.hold()
+        self.s.apprise_url = ""
+        self.reminder().check()
+        self.assertEqual(self.sent, [])
+
+    def test_failures(self):
+        self.hold(); self.at(9)
+        send_mock = mock.Mock(side_effect=[RuntimeError("Apprise answered 424"), RuntimeError("again"), None])
+        reminder = Reminder(self.service, send_mock)
+        reminder.check(); reminder.check()
+        self.assertEqual(send_mock.call_count, 1)  # waits before trying again
+        for _ in range(3):
+            reminder._retry_at = 0
+            reminder.check()
+        self.assertEqual(send_mock.call_count, 3)
+        warnings = self.service.store.all("select * from log where level='warning'")
+        self.assertEqual(len(warnings), 1)
+        self.at(9, day=2)
+        unsure = Reminder(self.service, mock.Mock(side_effect=Unsure))
+        unsure.check(); unsure.check()
+        self.assertEqual(unsure._send.call_count, 1)
+
+    def test_send(self):
+        seen, answers = [], [200, 204, 424, 504]
+
+        class Apprise(BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                self.send_response(answers[len(seen) - 1])
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+        server = HTTPServer(("127.0.0.1", 0), Apprise)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/notify/secret"
+        send(url, "T", "B", "tag")
+        self.assertEqual(seen[0], ("/notify/secret", {"title": "T", "body": "B", "type": "info", "tag": "tag"}))
+        for _ in range(2):
+            with self.assertRaises(RuntimeError) as error:
+                send(url, "T", "B")
+            self.assertNotIn("secret", str(error.exception))
+        self.assertNotIn("tag", seen[1][1])
+        with self.assertRaises(Unsure):
+            send(url, "T", "B")
+
+
 class Background(unittest.TestCase):
     def test_failures_and_stop(self):
         jobs = Jobs()
@@ -485,7 +574,10 @@ class Config(unittest.TestCase):
         self.assertFalse(Settings.from_env({**env, "REPORT_ONLY": "False"}).report_only)
         with self.assertRaises(ValueError):
             Settings.from_env({})
-        s = Settings.from_env(env)
+        with self.assertRaises(ValueError):
+            Settings.from_env({**env, "APPRISE_URL": "apprise/notify/x"})
+        s = Settings.from_env({**env, "NOTIFY_TIME": "", "APPRISE_URL": ""})
+        self.assertEqual((s.notify_time, s.apprise_url), (clock(9, 0), ""))
         self.assertTrue(s.is_quiet(datetime(2026, 1, 1, 6, 30)))
         self.assertFalse(s.is_quiet(datetime(2026, 1, 1, 7, 30)))
         s.quiet_start, s.quiet_end = clock(23, 0), clock(1, 0)

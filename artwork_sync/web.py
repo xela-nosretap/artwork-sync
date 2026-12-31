@@ -217,7 +217,7 @@ def render(service, token, jobs, message="", tab="tv", nonce=""):
             off = " disabled" if ("review", r["id"]) in busy_items else ""
             files = service.store.all(
                 "select role, path from review_files where review=? order by role<>'poster', role", r["id"])
-            title = f'{r["title"]} ({r["year"]})' if r["year"] else f'{r["title"]} collection'
+            title = service._label_row(r)
             out.append(
                 f'<li><b>{e(title)}</b><p class="soft warn">{"TV" if r["kind"] == "tv" else "Movies"}: '
                 f'{e(r["reason"])}</p><p class=soft>{len(files)} image(s): '

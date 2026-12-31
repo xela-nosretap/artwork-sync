@@ -34,6 +34,10 @@ class Settings:
     quality: int = 85
     port: int = 8080
     timezone: str = "Europe/London"
+    apprise_url: str = ""  # reminders are off when empty
+    apprise_tag: str = ""
+    notify_time: time = time(9, 0)
+    page_url: str = ""
 
     @classmethod
     def from_env(cls, env=os.environ) -> "Settings":
@@ -44,6 +48,9 @@ class Settings:
             raise ValueError("missing settings: " + ", ".join(missing))
         # Anything except an explicit "false" keeps the safe mode on.
         report_only = env.get("REPORT_ONLY", "true").strip().lower() != "false"
+        apprise_url = env.get("APPRISE_URL", "").strip()
+        if apprise_url and not apprise_url.startswith(("http://", "https://")):
+            raise ValueError("APPRISE_URL should look like http://apprise:8000/notify/KEY")
         return cls(
             incoming=Path(env.get("INCOMING_DIR", "/incoming")),
             assets=Path(env.get("ASSETS_DIR", "/assets")),
@@ -62,6 +69,10 @@ class Settings:
             quality=int(env.get("WEBP_QUALITY", "85")),
             port=int(env.get("PORT", "8080")),
             timezone=env.get("TZ") or "Europe/London",
+            apprise_url=apprise_url,
+            apprise_tag=env.get("APPRISE_TAG", "").strip(),
+            notify_time=_time(env.get("NOTIFY_TIME") or "09:00"),
+            page_url=env.get("PAGE_URL", "").strip(),
         )
 
     def now(self) -> datetime:
