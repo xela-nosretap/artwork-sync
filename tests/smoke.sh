@@ -24,7 +24,7 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$work/incoming:/incoming" "$image
 poster="$work/assets/tv/Test Show (2020)/Season01.webp"
 for _ in $(seq 1 30); do
   if [[ -s "$poster" ]]; then
-    docker exec "app-$$" python -c "import urllib.request as u; assert b'Filed 1 image' in u.urlopen('http://127.0.0.1:8080/').read()"
+    docker exec "app-$$" python -c "import urllib.request as u; assert b'Filed 1 image' in u.urlopen('http://127.0.0.1:8080/?tab=activity').read()"
     echo "Smoke test passed"
     exit 0
   fi
