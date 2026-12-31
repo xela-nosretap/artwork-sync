@@ -23,7 +23,7 @@ from artwork_sync import library, names
 from artwork_sync.config import Settings
 from artwork_sync.jobs import Jobs
 from artwork_sync.library import Item, Library
-from artwork_sync.notify import Reminder, Unsure, send
+from artwork_sync.notify import Reminder, Unsure, send, send_test
 from artwork_sync.service import Refused, Service
 from artwork_sync.web import make_server, render
 
@@ -451,6 +451,43 @@ class Web(Base):
         self.assertEqual(page.count("<details open>"), 1)
         self.assertNotIn("Artwork to review", page)
         self.assertNotIn("newest", render(self.service, "t", Jobs()).decode())
+
+
+    def test_settings(self):
+        page = lambda: render(self.service, "t", Jobs(), tab="settings").decode()
+        self.assertIn("Development build", page())
+        self.assertIn("value=test disabled", page())
+        self.s.build, self.s.sonarr_key, self.s.radarr_key = "42", "sonarrkey", "radarrkey"
+        self.s.sonarr_url = "http://me:password@sonarr:8989"
+        self.s.apprise_url = "http://apprise:8000/notify/secret"
+        for text in ("Build 42<", "http://apprise:8000<", "http://sonarr:8989<", "value=test>"):
+            self.assertIn(text, page())
+        for text in ("secret", "sonarrkey", "radarrkey", "password"):
+            self.assertNotIn(text, page())
+
+        server = make_server(self.service, 0, "127.0.0.1")
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        token = urllib.request.urlopen(base + "/?tab=settings").read().decode().split('name="token" value="')[1].split('"')[0]
+        body = urllib.parse.urlencode({"token": token, "tab": "settings", "action": "test"}).encode()
+        with mock.patch("artwork_sync.web.send_test", return_value="Test sent.") as sent:
+            with urllib.request.urlopen(base + "/settings", body) as reply:
+                self.assertIn("tab=settings", reply.url)
+                url = reply.url
+            for _ in range(100):
+                text = urllib.request.urlopen(url).read().decode()
+                if "Test sent." in text:
+                    break
+                time.sleep(.02)
+        self.assertIn("Test sent.", text)
+        sent.assert_called_once_with(self.s)
+
+    def test_test_message(self):
+        self.assertIn("delivered", send_test(self.s, mock.Mock()))
+        self.assertIn("may still arrive", send_test(self.s, mock.Mock(side_effect=Unsure)))
+        self.assertIn("answered 404", send_test(self.s, mock.Mock(side_effect=RuntimeError("Apprise answered 404"))))
+        self.assertEqual(self.service.store.state("reminded"), "")
 
 
 class Reminders(Base):

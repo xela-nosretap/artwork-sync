@@ -16,9 +16,11 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from PIL import Image
 
 from .jobs import Jobs
+from .notify import send_test
 from .service import Refused
 
 TABS = {"tv": "Sonarr", "movies": "Radarr"}
+PAGES = {**TABS, "activity": "Recent activity", "settings": "Settings"}
 ACTIVITY_SHOWN = 1000
 THUMBS_SHOWN = 12
 
@@ -26,7 +28,7 @@ STYLE = """
 :root{--bg:#f6f6f4;--card:#fff;--text:#22252a;--soft:#666c75;--line:#dcdeda;--accent:#17695b;--warn:#9a5700}
 @media(prefers-color-scheme:dark){:root{--bg:#17191c;--card:#202327;--text:#e7e8e9;--soft:#a0a6ad;--line:#363a40;--accent:#66c5b2;--warn:#e8ad5c}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,sans-serif}
-main{max-width:60rem;margin:auto;padding:1.5rem 1rem 4rem}h1{font-size:1.5rem;margin:0}h2{font-size:1.15rem;margin:2.2rem 0 .6rem}
+main{max-width:60rem;margin:auto;padding:1.5rem 1rem 4rem}h1{font-size:1.5rem;margin:0}.top{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 .6rem}h2{font-size:1.15rem;margin:2.2rem 0 .6rem}
 p{margin:.3rem 0}.soft{color:var(--soft);font-size:.9rem}.warn{color:var(--warn)}
 .notice{border:1px solid var(--line);background:var(--card);padding:.7rem 1rem;border-radius:8px;margin:1rem 0}
 ul{list-style:none;margin:0;padding:0;border:1px solid var(--line);border-radius:8px;background:var(--card)}
@@ -36,7 +38,8 @@ input[type=text]{flex:1 1 16rem;min-width:0;font:inherit;padding:.45rem .6rem;bo
 button{font:inherit;padding:.45rem .9rem;border-radius:6px;border:1px solid var(--accent);background:transparent;color:var(--accent);cursor:pointer}
 button.main{background:var(--accent);color:var(--card)}button:disabled{opacity:.45;cursor:default}
 .actions{display:flex;flex-wrap:wrap;gap:.6rem;margin:.7rem 0}:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
-.tabs{display:flex;gap:.3rem;border-bottom:1px solid var(--line);margin-bottom:.8rem}
+dl{display:grid;grid-template-columns:minmax(8rem,2fr) 3fr;gap:.4rem 1rem;margin:0}dt{color:var(--soft)}dd{margin:0;overflow-wrap:anywhere}
+.tabs{display:flex;flex-wrap:wrap;gap:.3rem;border-bottom:1px solid var(--line);margin-bottom:.8rem}
 .tabs a{padding:.55rem 1rem;color:var(--soft);text-decoration:none;border-bottom:3px solid transparent;margin-bottom:-1px}
 .tabs a[aria-current]{color:var(--text);font-weight:600;border-color:var(--accent)}
 .count{display:inline-block;min-width:1.7rem;padding:0 .45rem;margin-left:.3rem;border-radius:1rem;background:var(--line);color:var(--text);font-size:.85rem;text-align:center}
@@ -143,13 +146,47 @@ def activity(service):
     return "".join(out)
 
 
+def address(url):
+    """The server part of an address, without any login or key."""
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc.rsplit('@', 1)[-1]}" if parts.netloc else "Not set"
+
+
+def settings_page(s, hidden):
+    e = escape
+
+    def section(title, rows):
+        return (f"<h2>{title}</h2><dl>"
+                + "".join(f"<dt>{name}</dt><dd>{e(str(value))}</dd>" for name, value in rows) + "</dl>")
+    on = bool(s.apprise_url)
+    out = [section("Notifications", [
+        ("Daily reminder", f"On, at {s.notify_time:%H:%M}" if on else "Off"),
+        ("Apprise", address(s.apprise_url)),
+        ("Apprise tag", s.apprise_tag or "Not set"),
+        ("Link in messages", s.page_url or "Not set")])]
+    out.append(f"<form method=post action=/settings class=actions>{hidden}"
+               f'<button class=main name=action value=test{"" if on else " disabled"}>'
+               "Send test notification</button></form>")
+    if not on:
+        out.append("<p class=soft>Set <code>APPRISE_URL</code> to turn notifications on.</p>")
+    out.append(section("General", [
+        ("Mode", "Report only, nothing is changed" if s.report_only else "Live"),
+        ("Sonarr", address(s.sonarr_url)), ("Radarr", address(s.radarr_url)),
+        ("Daily name check", f"{s.sync_time:%H:%M}"),
+        ("No changes between", f"{s.quiet_start:%H:%M} and {s.quiet_end:%H:%M}"),
+        ("Old copies kept for", f"{s.keep_days} days"), ("Time zone", s.timezone)]))
+    out.append("<p class=soft>To change these, edit <code>.env</code> and redeploy the container.</p>")
+    return "".join(out)
+
+
 def render(service, token, jobs, message="", tab="tv", nonce=""):
     s, e = service.s, escape
     hidden = f'<input type="hidden" name="token" value="{token}">'
     locked = " disabled" if s.report_only else ""
     out = ["<!doctype html><html lang=en><meta charset=utf-8>"
            '<meta name=viewport content="width=device-width,initial-scale=1">'
-           f"<title>Artwork sync</title><style>{STYLE}</style><main><h1>Artwork sync</h1>"
+           f"<title>Artwork sync</title><style>{STYLE}</style><main><div class=top><h1>Artwork sync</h1>"
+           f'<span class=soft>{"Build " + e(s.build) if s.build else "Development build"}</span></div>'
            f'<p class=soft>Folder names last checked: {e(service.last_sync or "not yet")}</p>']
     working, busy_items = status(service, jobs), jobs.locked_items()
     out.append(f'<p id=working class=notice role=status{" data-busy=1" if working else " hidden"}>{e(working)}</p>')
@@ -168,15 +205,19 @@ def render(service, token, jobs, message="", tab="tv", nonce=""):
         current = " aria-current=page" if kind == tab else ""
         out.append(f'<a href="/?tab={kind}"{current}>{name} <span class=count>{counts[kind]}'
                    '<span class=sr> to rename</span></span></a>')
-    current = " aria-current=page" if tab == "activity" else ""
-    out.append(f'<a href="/?tab=activity"{current}>Recent activity</a></nav>')
+    for page in ("activity", "settings"):
+        current = " aria-current=page" if tab == page else ""
+        out.append(f'<a href="/?tab={page}"{current}>{PAGES[page]}</a>')
+    out.append("</nav>")
+    hidden += f'<input type="hidden" name="tab" value="{tab}">'
     end = f"</main><script nonce={nonce}>{SCRIPT}</script></html>"
     if tab == "activity":
         return "".join(out + [activity(service), end]).encode()
+    if tab == "settings":
+        return "".join(out + [settings_page(s, hidden), end]).encode()
 
     app = TABS[tab]
     out.append("<h2>Folder renames</h2>")
-    hidden += f'<input type="hidden" name="tab" value="{tab}">'
     rows = service.store.all(
         "select * from renames where status='pending' and kind=? order by certain desc, source", tab)
     if rows:
@@ -282,7 +323,7 @@ def make_server(service, port, host="", jobs=None):
             if job:
                 message = job.message
             nonce = secrets.token_urlsafe(16)
-            self._send(200, render(service, token, jobs, message, tab if tab in TABS or tab == "activity" else "tv", nonce),
+            self._send(200, render(service, token, jobs, message, tab if tab in PAGES else "tv", nonce),
                        nonce=nonce)
 
         def do_POST(self):
@@ -293,7 +334,7 @@ def make_server(service, port, host="", jobs=None):
             first = lambda name: form.get(name, [""])[0]
             if not hmac.compare_digest(first("token").encode(), token.encode()):
                 return self._send(403, b"This page is out of date. Go back and reload it.", "text/plain")
-            answer = {"tab": first("tab") if first("tab") in TABS else "tv"}
+            answer = {"tab": first("tab") if first("tab") in PAGES else "tv"}
             try:
                 result = self._act(urlsplit(self.path).path, first, form)
             except (Refused, ValueError) as error:
@@ -352,6 +393,10 @@ def make_server(service, port, host="", jobs=None):
                     service.sync()
                     return "Folder names checked."
                 return jobs.add("Checking folder names", check)
+            if path == "/settings" and action == "test":
+                if not service.s.apprise_url:
+                    return "Set APPRISE_URL first."
+                return jobs.add("Sending a test notification", lambda: send_test(service.s))
             raise ValueError("Unknown action")
 
     class Server(ThreadingHTTPServer):

@@ -38,6 +38,7 @@ class Settings:
     apprise_tag: str = ""
     notify_time: time = time(9, 0)
     page_url: str = ""
+    build: str = ""  # set when GitHub builds the image
 
     @classmethod
     def from_env(cls, env=os.environ) -> "Settings":
@@ -73,6 +74,7 @@ class Settings:
             apprise_tag=env.get("APPRISE_TAG", "").strip(),
             notify_time=_time(env.get("NOTIFY_TIME") or "09:00"),
             page_url=env.get("PAGE_URL", "").strip(),
+            build=env.get("BUILD_NUMBER", ""),
         )
 
     def now(self) -> datetime:

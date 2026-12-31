@@ -6,6 +6,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY artwork_sync ./artwork_sync
 
+ARG BUILD=
+ENV BUILD_NUMBER=$BUILD
 USER 1000:1000
 EXPOSE 8080
 HEALTHCHECK --interval=60s --timeout=20s --start-period=60s \

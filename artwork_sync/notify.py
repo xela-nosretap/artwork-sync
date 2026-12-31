@@ -36,6 +36,20 @@ def send(url, title, body, tag=""):
         raise Unsure from None
 
 
+def send_test(settings, send=send):
+    """Send a test message now and return what happened, for the page."""
+    body = "Notifications from Artwork sync are working."
+    if settings.page_url:
+        body += f"\n\n{settings.page_url}"
+    try:
+        send(settings.apprise_url, "Artwork sync: test", body, settings.apprise_tag)
+    except Unsure:
+        return "Apprise took too long to answer. The test may still arrive."
+    except Exception as error:
+        return f"Could not send the test: {getattr(error, 'reason', error)}"
+    return "Test sent. Apprise says it was delivered."
+
+
 class Reminder:
     def __init__(self, service, send=send):
         self.service, self.s, self._send = service, service.s, send
