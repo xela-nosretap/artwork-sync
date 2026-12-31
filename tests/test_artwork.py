@@ -12,6 +12,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from datetime import datetime, time as clock
+from html import unescape
 from pathlib import Path
 from unittest import mock
 
@@ -22,7 +23,7 @@ from artwork_sync.config import Settings
 from artwork_sync.jobs import Jobs
 from artwork_sync.library import Item, Library
 from artwork_sync.service import Refused, Service
-from artwork_sync.web import make_server
+from artwork_sync.web import make_server, render
 
 
 def picture(mode="RGB", fmt="PNG", colour=0):
@@ -407,6 +408,47 @@ class Web(Base):
             time.sleep(.05)
         self.assertIn("Renamed 1 folder(s).", get("/?tab=tv&job=1"))
         self.assertIn("I Am a Killer (2018)", self.service.folders("tv"))
+
+
+    def test_review_images(self):
+        (self.s.incoming / "movies/Big & Bold (2022).png").write_bytes(picture())
+        self.poll()
+        row = self.service.store.one("select * from review_files")
+        # Make it large, so shrinking shows.
+        Image.new("RGB", (1000, 1500)).save(self.service.review_dir / row["path"])
+        page = render(self.service, "t", Jobs()).decode()
+        link = unescape(page.split('<img src="')[1].split('"')[0])
+        server = make_server(self.service, 0, "127.0.0.1")
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        for extra, size in (("", (240, 360)), ("&full=1", (1000, 1500))):
+            with urllib.request.urlopen(base + link + extra) as reply:
+                self.assertEqual(reply.headers["Content-Type"], "image/webp")
+                self.assertEqual(Image.open(io.BytesIO(reply.read())).size, size)
+        for bad in ("review=99&role=poster", "review=x&role=poster", "review=1&role=../../artwork.db", ""):
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                urllib.request.urlopen(f"{base}/image?{bad}")
+            self.assertEqual(error.exception.code, 404)
+            error.exception.close()
+        # A missing file must not break the page.
+        (self.service.review_dir / row["path"]).unlink()
+        self.assertNotIn("<img", render(self.service, "t", Jobs()).decode())
+
+    def test_activity(self):
+        self.s.now = lambda: datetime(2026, 12, 31, 9, 0)
+        add = "insert into log (at,level,message) values (?,?,?)"
+        self.service.store.run(add, "2026-12-01 10:00:00", "info", "oldest")
+        self.service.store.run(add, "2026-12-30 10:00:00", "warning", "<i>older")
+        self.service.store.run(add, "2026-12-31 08:00:00", "info", "newest")
+        page = render(self.service, "t", Jobs(), tab="activity").decode()
+        order = ["Today, Thursday 31 December 2026", "newest", "Yesterday, Wednesday 30 December 2026",
+                 "1 entry, 1 warning", "&lt;i&gt;older", "Tuesday 1 December 2026", "oldest"]
+        places = [page.index(text) for text in order]
+        self.assertEqual(places, sorted(places))
+        self.assertEqual(page.count("<details open>"), 1)
+        self.assertNotIn("Artwork to review", page)
+        self.assertNotIn("newest", render(self.service, "t", Jobs()).decode())
 
 
 class Background(unittest.TestCase):

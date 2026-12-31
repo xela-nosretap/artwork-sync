@@ -2,18 +2,25 @@
 from __future__ import annotations
 
 import hmac
+import io
 import json
 import logging
 import secrets
 import sys
+from datetime import datetime, timedelta
 from html import escape
+from itertools import groupby
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
+
+from PIL import Image
 
 from .jobs import Jobs
 from .service import Refused
 
 TABS = {"tv": "Sonarr", "movies": "Radarr"}
+ACTIVITY_SHOWN = 1000
+THUMBS_SHOWN = 12
 
 STYLE = """
 :root{--bg:#f6f6f4;--card:#fff;--text:#22252a;--soft:#666c75;--line:#dcdeda;--accent:#17695b;--warn:#9a5700}
@@ -33,6 +40,9 @@ button.main{background:var(--accent);color:var(--card)}button:disabled{opacity:.
 .tabs a{padding:.55rem 1rem;color:var(--soft);text-decoration:none;border-bottom:3px solid transparent;margin-bottom:-1px}
 .tabs a[aria-current]{color:var(--text);font-weight:600;border-color:var(--accent)}
 .count{display:inline-block;min-width:1.7rem;padding:0 .45rem;margin-left:.3rem;border-radius:1rem;background:var(--line);color:var(--text);font-size:.85rem;text-align:center}
+.thumbs{display:flex;flex-wrap:wrap;gap:.6rem;margin:.6rem 0}.thumbs a{display:block;text-align:center;color:var(--soft);font-size:.8rem}
+.thumbs img{display:block;height:9rem;width:auto;min-width:3rem;max-width:100%;object-fit:contain;border-radius:6px;background:#7c8188}
+details{margin:.6rem 0}summary{cursor:pointer;padding:.4rem 0;font-weight:600}summary .soft{font-weight:400}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 .renames{margin-top:.6rem}.pair,.head{display:grid;grid-template-columns:1.2rem 1fr 1fr;gap:.1rem 1rem}.pair{cursor:pointer}
 .head{font-weight:600;font-size:.9rem;color:var(--soft)}.note{grid-column:2/-1}.tag{display:none;color:var(--soft);font-size:.8rem}
@@ -73,6 +83,66 @@ def status(service, jobs):
     return f"{text}\u2026" + (f" ({waiting} more waiting)" if waiting else "")
 
 
+def review_image(service, review, role, full=False):
+    """Return a held image as WebP, or None. Only files the app recorded are read."""
+    row = service.store.one("select path from review_files where review=? and role=?", review, role)
+    if not row:
+        return None
+    try:
+        path = service.review_dir / row["path"]
+        if full:
+            return path.read_bytes()
+        with Image.open(path) as image:
+            image.thumbnail((640, 360))
+            out = io.BytesIO()
+            image.save(out, "WEBP", quality=80)
+            return out.getvalue()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return None
+
+
+def thumbnails(service, review, title, files):
+    out = ["<div class=thumbs>"]
+    for f in files[:THUMBS_SHOWN]:
+        try:
+            version = (service.review_dir / f["path"]).stat().st_mtime_ns
+        except OSError:
+            continue
+        # The version lets browsers keep thumbnails without showing a replaced image.
+        link = escape("/image?" + urlencode({"review": review, "role": f["role"], "v": version}))
+        out.append(f'<a href="{link}&amp;full=1" target=_blank rel=noopener>'
+                   f'<img src="{link}" loading=lazy alt="{escape(title)}, {escape(f["role"])}">'
+                   f'{escape(f["role"].replace("_", " "))}</a>')
+    return "".join(out) + "</div>"
+
+
+def activity(service):
+    """The log, newest first, with a section for each day."""
+    e = escape
+    rows = service.store.all("select * from log order by id desc limit ?", ACTIVITY_SHOWN)
+    out = ["<h2>Recent activity</h2>"]
+    if not rows:
+        out.append("<p class=soft>Nothing yet.</p>")
+    today = service.s.now().date()
+    names = {str(today): "Today, ", str(today - timedelta(days=1)): "Yesterday, "}
+    for n, (day, entries) in enumerate(groupby(rows, key=lambda r: r["at"][:10])):
+        entries = list(entries)
+        date = datetime.strptime(day, "%Y-%m-%d")
+        warnings = sum(r["level"] == "warning" for r in entries)
+        note = f"{len(entries)} {'entry' if len(entries) == 1 else 'entries'}"
+        if warnings:
+            note += f", {warnings} {'warning' if warnings == 1 else 'warnings'}"
+        out.append(f'<details{"" if n else " open"}><summary>{names.get(day, "")}{date:%A} {date.day} {date:%B %Y} '
+                   f'<span class=soft>({note})</span></summary><ul>')
+        for r in entries:
+            style = " class=warn" if r["level"] == "warning" else ""
+            out.append(f'<li><span class=soft>{e(r["at"][11:])}</span><br><span{style}>{e(r["message"])}</span></li>')
+        out.append("</ul></details>")
+    if len(rows) == ACTIVITY_SHOWN:
+        out.append(f"<p class=soft>Showing the latest {ACTIVITY_SHOWN:,} entries.</p>")
+    return "".join(out)
+
+
 def render(service, token, jobs, message="", tab="tv", nonce=""):
     s, e = service.s, escape
     hidden = f'<input type="hidden" name="token" value="{token}">'
@@ -91,15 +161,21 @@ def render(service, token, jobs, message="", tab="tv", nonce=""):
     for problem in service.problems.values():
         out.append(f'<p class="notice warn">{e(problem)}</p>')
 
-    app = TABS[tab]
     counts = {kind: service.store.one(
         "select count(*) n from renames where status='pending' and kind=?", kind)["n"] for kind in TABS}
-    out.append("<h2>Folder renames</h2><nav class=tabs aria-label='Folder renames'>")
+    out.append("<nav class=tabs aria-label=Sections>")
     for kind, name in TABS.items():
         current = " aria-current=page" if kind == tab else ""
         out.append(f'<a href="/?tab={kind}"{current}>{name} <span class=count>{counts[kind]}'
                    '<span class=sr> to rename</span></span></a>')
-    out.append("</nav>")
+    current = " aria-current=page" if tab == "activity" else ""
+    out.append(f'<a href="/?tab=activity"{current}>Recent activity</a></nav>')
+    end = f"</main><script nonce={nonce}>{SCRIPT}</script></html>"
+    if tab == "activity":
+        return "".join(out + [activity(service), end]).encode()
+
+    app = TABS[tab]
+    out.append("<h2>Folder renames</h2>")
     hidden += f'<input type="hidden" name="tab" value="{tab}">'
     rows = service.store.all(
         "select * from renames where status='pending' and kind=? order by certain desc, source", tab)
@@ -139,12 +215,14 @@ def render(service, token, jobs, message="", tab="tv", nonce=""):
         out.append("<ul>")
         for r in reviews:
             off = " disabled" if ("review", r["id"]) in busy_items else ""
-            files = service.store.all("select role from review_files where review=? order by role", r["id"])
+            files = service.store.all(
+                "select role, path from review_files where review=? order by role<>'poster', role", r["id"])
             title = f'{r["title"]} ({r["year"]})' if r["year"] else f'{r["title"]} collection'
             out.append(
                 f'<li><b>{e(title)}</b><p class="soft warn">{"TV" if r["kind"] == "tv" else "Movies"}: '
                 f'{e(r["reason"])}</p><p class=soft>{len(files)} image(s): '
                 f'{e(service._summary([f["role"] for f in files]))}</p>'
+                f'{thumbnails(service, r["id"], title, files)}'
                 f'<form method=post action=/reviews class=actions autocomplete=off>{hidden}<input type=hidden name=id value={r["id"]}>'
                 f'<input type=text name=folder aria-label="Folder name for {e(title, quote=True)}" '
                 f'placeholder="Folder name" value="{e(r["suggestion"], quote=True)}">'
@@ -155,11 +233,7 @@ def render(service, token, jobs, message="", tab="tv", nonce=""):
     else:
         out.append("<p class=soft>Nothing is waiting.</p>")
 
-    out.append("<h2>Recent activity</h2><ul>")
-    for r in service.store.all("select * from log order by id desc limit 100"):
-        style = ' class=warn' if r["level"] == "warning" else ""
-        out.append(f'<li><span class=soft>{e(r["at"])}</span><br><span{style}>{e(r["message"])}</span></li>')
-    out.append(f"</ul></main><script nonce={nonce}>{SCRIPT}</script></html>")
+    out.append(end)
     return "".join(out).encode()
 
 
@@ -171,15 +245,16 @@ def make_server(service, port, host="", jobs=None):
         def log_message(self, fmt, *args):
             logging.getLogger("web").debug(fmt, *args)
 
-        def _send(self, status, body, kind="text/html; charset=utf-8", nonce=""):
+        def _send(self, status, body, kind="text/html; charset=utf-8", nonce="",
+                  cache="no-store"):
             self.send_response(status)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache)
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Content-Security-Policy",
                              "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
-                             "connect-src 'self'" + (f"; script-src 'nonce-{nonce}'" if nonce else ""))
+                             "connect-src 'self'; img-src 'self'" + (f"; script-src 'nonce-{nonce}'" if nonce else ""))
             self.end_headers()
             self.wfile.write(body)
 
@@ -191,9 +266,15 @@ def make_server(service, port, host="", jobs=None):
                 text = status(service, jobs)
                 return self._send(200, json.dumps({"busy": bool(text), "text": text}).encode(),
                                   "application/json")
+            query = parse_qs(url.query)
+            if url.path == "/image":
+                review = query.get("review", [""])[0]
+                image = review_image(service, int(review), query.get("role", [""])[0], "full" in query) \
+                    if review.isascii() and review.isdigit() and len(review) < 10 else None
+                if image:
+                    return self._send(200, image, "image/webp", cache="private, max-age=86400")
             if url.path != "/":
                 return self._send(404, b"Not found", "text/plain")
-            query = parse_qs(url.query)
             tab = query.get("tab", [""])[0]
             message = query.get("message", [""])[0][:500]
             job = query.get("job", [""])[0]
@@ -201,7 +282,7 @@ def make_server(service, port, host="", jobs=None):
             if job:
                 message = job.message
             nonce = secrets.token_urlsafe(16)
-            self._send(200, render(service, token, jobs, message, tab if tab in TABS else "tv", nonce),
+            self._send(200, render(service, token, jobs, message, tab if tab in TABS or tab == "activity" else "tv", nonce),
                        nonce=nonce)
 
         def do_POST(self):
