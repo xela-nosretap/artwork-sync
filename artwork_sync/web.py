@@ -26,6 +26,7 @@ TABS = {"tv": "Sonarr", "movies": "Radarr"}
 PAGES = {**TABS, "health": "Health", "restore": "Restore", "retry": "Failed imports", "activity": "Recent activity", "settings": "Settings"}
 ACTIVITY_SHOWN = 1000
 THUMBS_SHOWN = 12
+BACKUPS_SHOWN = 10
 
 STYLE = """
 :root{--bg:#f6f6f4;--card:#fff;--text:#22252a;--soft:#666c75;--line:#dcdeda;--accent:#17695b;--warn:#9a5700}
@@ -48,6 +49,9 @@ dl{display:grid;grid-template-columns:minmax(8rem,2fr) 3fr;gap:.4rem 1rem;margin
 .count{display:inline-block;min-width:1.7rem;padding:0 .45rem;margin-left:.3rem;border-radius:1rem;background:var(--line);color:var(--text);font-size:.85rem;text-align:center}
 .thumbs{display:flex;flex-wrap:wrap;gap:.6rem;margin:.6rem 0}.thumbs a{display:block;text-align:center;color:var(--soft);font-size:.8rem}
 .thumbs img{display:block;height:9rem;width:auto;min-width:3rem;max-width:100%;object-fit:contain;border-radius:6px;background:#7c8188}
+h3.kind{font-size:1rem;margin:1.4rem 0 .4rem}.title{border:1px solid var(--line);border-radius:8px;background:var(--card);padding:.2rem 1rem}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(10rem,1fr));gap:1rem;border:0;margin:.5rem 0 1rem}.cards li{border:0;padding:0}
+.cards img{display:block;width:100%;height:9rem;object-fit:contain;border-radius:6px;background:var(--bg)}.cards button{margin-top:.3rem}
 details{margin:.6rem 0}summary{cursor:pointer;padding:.4rem 0;font-weight:600}summary .soft{font-weight:400}
 .health-section>summary{position:sticky;top:0;z-index:2;background:var(--bg);padding:.65rem 0}
 .health-section[open]>summary{border-bottom:1px solid var(--line)}
@@ -96,6 +100,22 @@ if(sections.length){
     const title=event.target.closest('details').querySelector('summary').textContent;
     sessionStorage.setItem(key,JSON.stringify([title.slice(0,title.lastIndexOf(' (')),scrollY]));
   });
+}
+// Keep the same titles open after restoring something.
+const titles=document.querySelectorAll('.title');
+if(titles.length){
+  const open=new Set(JSON.parse(sessionStorage.getItem('restore-open')||'[]'));
+  for(const d of document.querySelectorAll('details[data-key]')){
+    d.open=open.has(d.dataset.key);
+    d.addEventListener('toggle',()=>{
+      d.open?open.add(d.dataset.key):open.delete(d.dataset.key);
+      sessionStorage.setItem('restore-open',JSON.stringify([...open]));
+    });
+  }
+  const y=sessionStorage.getItem('restore-y');
+  sessionStorage.removeItem('restore-y');
+  if(y)scrollTo(0,Number(y));
+  document.addEventListener('submit',()=>sessionStorage.setItem('restore-y',scrollY));
 }
 const box=document.getElementById('working');let touched=false;
 addEventListener('input',()=>touched=true);
@@ -526,31 +546,66 @@ def maintenance_page(service, tab, hidden, locked, busy, report, rows):
             out.append(f"<h3>{escape(label)} ({len(paths)})</h3>")
             out.append(health_groups(label, paths, hidden, ignored=True))
         out.append("</details>")
+    elif tab == "restore":
+        out.append(restore_groups(service, hidden, locked, busy, rows))
     else:
-        restore = tab == "restore"
-        out.append(f"<p>Restore replaces the current image and backs it up for {service.s.keep_days} days. "
-                   "The original folder must still exist.</p>" if restore else
-                   "<p>Failed originals never expire. Retry sends the whole file back to incoming. "
+        out.append("<p>Failed originals never expire. Retry sends the whole file back to incoming. "
                    "Previously successful images in a zip can replace current artwork again.</p>")
-        if restore:
-            service.previews = {row[0]: row[1] for row in rows}
-        reasons = {r["path"]: r for r in service.store.all("select * from failures")} if not restore else {}
+        reasons = {r["path"]: r for r in service.store.all("select * from failures")}
         out.append(f"<p>{len(rows)} file(s)</p><ul>")
-        for key, path, kind, folder, match, _ in rows:
+        for key, path, kind, *_ in rows:
             disabled = " disabled" if (tab, key) in busy else locked
-            preview = ""
-            if restore:
-                preview = (f'<div class=thumbs><a href="/backup?key={key}&amp;full=1" target=_blank rel=noopener>'
-                           f'<img loading=lazy alt="Saved version" src="/backup?key={key}"></a></div>')
-                title = f"{kind}/{folder}/{match[1]}.webp"
-                detail = re.sub(r"(....)(..)(..)-(..)(..)(..)", r"\1-\2-\3 \4:\5:\6", match[2])
-            else:
-                title = f"{kind}/{path.name}"
-                row = reasons.get(str(path))
-                detail = f"{row['at']} · {row['reason']}" if row else "See Recent activity for details"
-            button = "Restore this version" if restore else "Retry import"
-            out.append(f'<li><b>{escape(title)}</b><p class=soft>{escape(detail)}</p>'
-                       f'{preview}<form method=post action=/{tab}>{hidden}<input type=hidden name=key value="{key}">'
-                       f'<button{disabled}>{button}</button></form></li>')
+            row = reasons.get(str(path))
+            detail = f"{row['at']} · {row['reason']}" if row else "See Recent activity for details"
+            out.append(f'<li><b>{escape(f"{kind}/{path.name}")}</b><p class=soft>{escape(detail)}</p>'
+                       f'<form method=post action=/retry>{hidden}<input type=hidden name=key value="{key}">'
+                       f'<button{disabled}>Retry import</button></form></li>')
         out.append("</ul>")
+    return "".join(out)
+
+
+def restore_groups(service, hidden, locked, busy, rows):
+    """Backups by TV shows and movies, then by title. Rows arrive newest first."""
+    service.previews = {row[0]: row[1] for row in rows}
+    out = [f"<p>Restore replaces the current image and backs it up for {service.s.keep_days} days. "
+           "The original folder must still exist.</p>"]
+    if not rows:
+        out.append("<p class=soft>No replaced artwork is saved.</p>")
+    when = lambda stamp: f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]} {stamp[9:11]}:{stamp[11:13]}"
+
+    def cards(folder, entries):
+        for key, _, _, _, match, _ in entries:
+            disabled = " disabled" if ("restore", key) in busy else locked
+            name, date = match[1].replace("_", " "), when(match[2])
+            about = escape(f"{folder}, {name}, replaced {date}")
+            yield (f'<li><a href="/backup?key={key}&amp;full=1" target=_blank rel=noopener>'
+                   f'<img loading=lazy alt="{about}" src="/backup?key={key}"></a>'
+                   f'<b>{escape(name)}</b><br><span class=soft>{date}</span>'
+                   f'<form method=post action=/restore>{hidden}<input type=hidden name=key value="{key}">'
+                   f'<button aria-label="Restore {about}"{disabled}>Restore</button></form></li>')
+
+    for kind, heading in (("tv", "TV shows"), ("movies", "Movies")):
+        folders = {}
+        for row in rows:
+            if row[2] == kind:
+                folders.setdefault(row[3], []).append(row)
+        if not folders:
+            continue
+        out.append(f"<h3 class=kind>{heading} ({sum(map(len, folders.values()))})</h3>")
+        for folder, entries in folders.items():
+            latest = when(entries[0][4][2])
+            # Main artwork first, then seasons and episodes in order, newest version first.
+            entries.sort(key=lambda row: (bool(re.match(r"S(eason)?\d", row[4][1])), row[4][1]))
+            group = escape(f"{kind}/{folder}")
+            count = f"{len(entries)} image{'' if len(entries) == 1 else 's'}"
+            out.append(f'<details class=title data-key="{group}"><summary>{escape(folder)} '
+                       f'<span class=soft>({count}, latest {latest})</span></summary><ul class=cards>')
+            out.extend(cards(folder, entries[:BACKUPS_SHOWN]))
+            out.append("</ul>")
+            more = entries[BACKUPS_SHOWN:]
+            if more:
+                out.append(f'<details data-key="{group}/more"><summary>Show {len(more)} more</summary><ul class=cards>')
+                out.extend(cards(folder, more))
+                out.append("</ul></details>")
+            out.append("</details>")
     return "".join(out)

@@ -68,6 +68,29 @@ class Maintenance(Base):
         with self.assertRaises(Refused):
             m.recover(self.service, "restore", key)
 
+    def test_restore_groups(self):
+        self.assertIn("No replaced artwork", self.page("restore"))
+        for folder, roles in (("tv/A & B (2000)", [f"S01E{n:02}" for n in range(1, 13)] + ["poster"]),
+                              ("tv/Small (2001)", ["Season01"]), ("movies/IT (2017)", ["poster"])):
+            for role in roles:
+                path = self.service.replaced_dir / folder / f"{role}.20270101-123456.webp"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(picture(fmt="WEBP"))
+        page = self.page("restore")
+        shows, movies = page.split("<h3 class=kind>TV shows (14)</h3>")[1].split("<h3 class=kind>Movies (1)</h3>")
+        self.assertIn("IT (2017)", movies)
+        self.assertNotIn("IT (2017)", shows)
+        big = shows.split('data-key="tv/A &amp; B (2000)">')[1].split("class=title")[0]
+        first, rest = big.split("Show 3 more")
+        self.assertIn("(13 images, latest 2027-01-01 12:34)", first)
+        self.assertEqual((first.count("<img"), rest.count("<img")), (10, 3))
+        self.assertLess(first.index("<b>poster</b>"), first.index("<b>S01E01</b>"))
+        self.assertIn("<b>S01E12</b>", rest)
+        self.assertIn("(1 image, latest", shows)
+        self.assertNotIn("more</summary>", movies)
+        self.assertEqual(page.count("<details"), page.count("</details>"))
+        self.assertEqual(page.count("name=key value="), 15)
+
     def test_legacy_and_expiry(self):
         path = self.service.replaced_dir / "tv/Show/poster.20250101-123456.webp"
         path.parent.mkdir(parents=True)

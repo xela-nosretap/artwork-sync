@@ -70,6 +70,7 @@ include the latest totals, and health findings alone do not trigger a message.
 Use **Ignore** to move a finding to **Ignored** and exclude it from Health totals and reminders. **Un-ignore** restores it. Preferences persist by issue type and reported path across scans and restarts. Only findings in the latest scan are shown.
 
 **Restore** previews retained backups, including older timestamp-only filenames.
+They are grouped by TV shows and movies, then by title, with the first 10 images shown.
 Restoring saves the current artwork first. If the folder has moved, or the image
 has changed since the page loaded, the action stops. Reload to see fresh entries.
 Backups and ignored findings follow a folder when it is renamed to match Sonarr or Radarr.
