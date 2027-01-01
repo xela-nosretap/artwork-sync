@@ -33,7 +33,11 @@ class Maintenance(Base):
             "Unexpected image names", "Unreadable images", "Unexpected dimensions",
             "Duplicate roles", "Missing main posters", "Unsupported format",
             "No certain library match", "Empty folders"})
-        self.assertIn("A &amp; B", self.page("health"))
+        page = self.page("health")
+        self.assertIn("A &amp; B", page)
+        self.assertEqual(page.count("<details class=health-section name=health-issues>"),
+                         len(result["issues"]))
+        self.assertIn(".health-section>summary{position:sticky;top:0", page)
         self.assertEqual(json.loads(self.service.store.state("health")), result)
         self.assertIsNone(Reminder(self.service).message())
 
@@ -132,6 +136,7 @@ class Maintenance(Base):
         m.scan(self.service)
         page = self.page("health").split("Unreadable images (3)")[1].split("</details>")[0]
         tv, movies = page.split("Movies (2)")
+        self.assertEqual(page.count('target="_blank" rel="noopener noreferrer"'), 4)
         self.assertIn("TV shows (1)", tv)
         self.assertIn("https://theposterdb.com/posters/133855", tv)
         self.assertIn("https://mediux.io/shows/133855", tv)

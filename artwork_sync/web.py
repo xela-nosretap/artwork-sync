@@ -48,6 +48,8 @@ dl{display:grid;grid-template-columns:minmax(8rem,2fr) 3fr;gap:.4rem 1rem;margin
 .thumbs{display:flex;flex-wrap:wrap;gap:.6rem;margin:.6rem 0}.thumbs a{display:block;text-align:center;color:var(--soft);font-size:.8rem}
 .thumbs img{display:block;height:9rem;width:auto;min-width:3rem;max-width:100%;object-fit:contain;border-radius:6px;background:#7c8188}
 details{margin:.6rem 0}summary{cursor:pointer;padding:.4rem 0;font-weight:600}summary .soft{font-weight:400}
+.health-section>summary{position:sticky;top:0;z-index:2;background:var(--bg);padding:.65rem 0}
+.health-section[open]>summary{border-bottom:1px solid var(--line)}
 .health-group{font-size:1rem;margin:.8rem 0 .4rem}
 .finding{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}.finding>span:first-child{flex:1 1 16rem;min-width:0}
 .sources{display:flex;gap:.4rem;margin-left:auto;flex-wrap:wrap;justify-content:flex-end}
@@ -62,6 +64,15 @@ details{margin:.6rem 0}summary{cursor:pointer;padding:.4rem 0;font-weight:600}su
 
 # Follows background work without reloading over ticks or typing.
 SCRIPT = """
+const sections=document.querySelectorAll('.health-section');
+for(const section of sections){
+  section.addEventListener('toggle',()=>{
+    if(!section.open)return;
+    for(const other of sections)if(other!==section)other.open=false;
+    // Closing a long section above can move the newly opened heading off screen.
+    if(section.getBoundingClientRect().top<0)section.scrollIntoView({block:'start'});
+  });
+}
 const box=document.getElementById('working');let touched=false;
 addEventListener('input',()=>touched=true);
 async function look(){
@@ -448,7 +459,7 @@ def maintenance_page(service, tab, hidden, locked, busy):
             return "".join(out + ["<p>No completed check yet.</p>"])
         out.append(f'<p>{report["at"]} · {report["folders"]:,} folders · {report["images"]:,} images · {report["count"]:,} findings</p>')
         for label, paths in sorted(report["issues"].items()):
-            out.append(f"<details><summary>{escape(label)} ({len(paths)})</summary>")
+            out.append(f"<details class=health-section name=health-issues><summary>{escape(label)} ({len(paths)})</summary>")
             for kind, title in (("tv", "TV shows"), ("movies", "Movies")):
                 entries = [p.partition("/")[2] for p in paths if p.partition("/")[0] == kind]
                 if not entries:
