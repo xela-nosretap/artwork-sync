@@ -145,3 +145,22 @@ class Maintenance(Base):
         self.assertIn("https://mediux.io/movies/123", movies)
         self.assertNotIn("/999", movies)
         self.assertEqual(movies.count("<button disabled"), 2)
+
+    def test_maintenance_counts_on_all_tabs(self):
+        page = self.page("tv")
+        for name in ("Health", "Restore", "Failed imports"):
+            self.assertIn(f"{name} <span class=count>0<", page)
+        self.asset("movies/IT (2017)/poster.webp", picture(fmt="WEBP"))
+        for colour in ("red", "blue"):
+            self.service._save("movies", "IT (2017)", "poster", picture(fmt="WEBP", colour=colour))
+        (self.s.incoming / "tv/bad.png").write_bytes(b"bad")
+        self.poll()
+        self.asset("tv/Example/bad.png", b"broken")
+        report = m.scan(self.service)
+        for tab in ("tv", "movies", "health", "restore", "retry", "settings", "activity"):
+            page = self.page(tab)
+            self.assertIn(f'Health <span class=count>{report["count"]}<', page)
+            self.assertIn("Restore <span class=count>2<", page)
+            self.assertIn("Failed imports <span class=count>1<", page)
+        next(self.service.failed_dir.rglob("*.png")).unlink()
+        self.assertIn("Failed imports <span class=count>0<", self.page("tv"))

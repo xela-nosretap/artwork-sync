@@ -113,7 +113,7 @@ def schedule(service, manual=False):
     return "Health check started."
 
 
-def inventory(service, action):
+def inventory_files(service, action):
     root = service.replaced_dir if action == "restore" else service.failed_dir
     for path in root.glob("*/*/*"):
         kind, folder, name = path.relative_to(root).parts
@@ -125,6 +125,14 @@ def inventory(service, action):
         try:
             if not path.is_file():
                 continue
+            yield path, kind, folder, match
+        except OSError:
+            continue
+
+
+def inventory(service, action):
+    for path, kind, folder, match in inventory_files(service, action):
+        try:
             stat = path.stat()
         except OSError:
             continue

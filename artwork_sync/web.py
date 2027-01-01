@@ -221,6 +221,15 @@ def render(service, token, jobs, message="", tab="tv", nonce=""):
 
     counts = {kind: service.store.one(
         "select count(*) n from renames where status='pending' and kind=?", kind)["n"] for kind in TABS}
+    report = json.loads(service.store.state("health") or "{}")
+    counts["health"] = report.get("count", 0)
+    rows = []
+    for action in ("restore", "retry"):
+        if action == tab:
+            rows = sorted(maintenance.inventory(service, tab), key=lambda r: r[-1], reverse=True)
+            counts[action] = len(rows)
+        else:
+            counts[action] = sum(1 for _ in maintenance.inventory_files(service, action))
     out.append("<nav class=tabs aria-label=Sections>")
     for kind, name in TABS.items():
         current = " aria-current=page" if kind == tab else ""
@@ -228,12 +237,13 @@ def render(service, token, jobs, message="", tab="tv", nonce=""):
                    '<span class=sr> to rename</span></span></a>')
     for page in ("health", "restore", "retry", "activity", "settings"):
         current = " aria-current=page" if tab == page else ""
-        out.append(f'<a href="/?tab={page}"{current}>{PAGES[page]}</a>')
+        badge = f' <span class=count>{counts[page]:,}</span>' if page in counts else ""
+        out.append(f'<a href="/?tab={page}"{current}>{PAGES[page]}{badge}</a>')
     out.append("</nav>")
     hidden += f'<input type="hidden" name="tab" value="{tab}">'
     end = f"</main><script nonce={nonce}>{SCRIPT}</script></html>"
     if tab in ("health", "restore", "retry"):
-        return "".join(out + [maintenance_page(service, tab, hidden, locked, busy_items), end]).encode()
+        return "".join(out + [maintenance_page(service, tab, hidden, locked, busy_items, report, rows), end]).encode()
     if tab == "activity":
         return "".join(out + [activity(service), end]).encode()
     if tab == "settings":
@@ -449,12 +459,11 @@ def health_row(kind, path):
     return f'<li class=finding><span>{escape(path)}</span><span class=sources>{"".join(links)}</span></li>'
 
 
-def maintenance_page(service, tab, hidden, locked, busy):
+def maintenance_page(service, tab, hidden, locked, busy, report, rows):
     out = [f"<h2>{PAGES[tab]}</h2>"]
     if tab == "health":
         out.append(f'<form method=post action=/health-scan>{hidden}<button class=main>Check artwork now</button></form>'
                    '<p class=soft>Weekly read-only check of TV and movie assets. Collection names and actual episode availability are not verified. Greyed-out buttons mean the folder has no TMDB ID.</p>')
-        report = json.loads(service.store.state("health") or "{}")
         if not report:
             return "".join(out + ["<p>No completed check yet.</p>"])
         out.append(f'<p>{report["at"]} · {report["folders"]:,} folders · {report["images"]:,} images · {report["count"]:,} findings</p>')
@@ -475,7 +484,6 @@ def maintenance_page(service, tab, hidden, locked, busy):
                    "The original folder must still exist.</p>" if restore else
                    "<p>Failed originals never expire. Retry sends the whole file back to incoming. "
                    "Previously successful images in a zip can replace current artwork again.</p>")
-        rows = sorted(maintenance.inventory(service, tab), key=lambda r: r[-1], reverse=True)
         if restore:
             service.previews = {row[0]: row[1] for row in rows}
         reasons = {r["path"]: r for r in service.store.all("select * from failures")} if not restore else {}
