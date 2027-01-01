@@ -124,3 +124,19 @@ class Maintenance(Base):
                 break
             time.sleep(.01)
         self.assertEqual((self.s.assets / "movies/IT (2017)/poster.webp").read_bytes(), old)
+
+    def test_health_links_by_folder(self):
+        self.asset("tv/Never Mind the Buzzcocks (2021) {tmdb-133855}/bad.png")
+        self.asset("movies/A & B (2010) {tmdb-123}/bad.png")
+        self.asset("movies/No ID/bad {tmdb-999}.png")
+        m.scan(self.service)
+        page = self.page("health").split("Unreadable images (3)")[1].split("</details>")[0]
+        tv, movies = page.split("Movies (2)")
+        self.assertIn("TV shows (1)", tv)
+        self.assertIn("https://theposterdb.com/posters/133855", tv)
+        self.assertIn("https://mediux.io/shows/133855", tv)
+        self.assertIn("A &amp; B", movies)
+        self.assertIn("https://theposterdb.com/posters/123", movies)
+        self.assertIn("https://mediux.io/movies/123", movies)
+        self.assertNotIn("/999", movies)
+        self.assertEqual(movies.count("<button disabled"), 2)

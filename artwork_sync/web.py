@@ -48,6 +48,11 @@ dl{display:grid;grid-template-columns:minmax(8rem,2fr) 3fr;gap:.4rem 1rem;margin
 .thumbs{display:flex;flex-wrap:wrap;gap:.6rem;margin:.6rem 0}.thumbs a{display:block;text-align:center;color:var(--soft);font-size:.8rem}
 .thumbs img{display:block;height:9rem;width:auto;min-width:3rem;max-width:100%;object-fit:contain;border-radius:6px;background:#7c8188}
 details{margin:.6rem 0}summary{cursor:pointer;padding:.4rem 0;font-weight:600}summary .soft{font-weight:400}
+.health-group{font-size:1rem;margin:.8rem 0 .4rem}
+.finding{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}.finding>span:first-child{flex:1 1 16rem;min-width:0}
+.sources{display:flex;gap:.4rem;margin-left:auto;flex-wrap:wrap;justify-content:flex-end}
+.sources a,.sources button{font-size:.85rem;padding:.35rem .65rem;border:1px solid var(--accent);border-radius:6px;color:var(--accent);text-decoration:none}
+.sources a:hover{background:var(--accent);color:var(--card)}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 .renames{margin-top:.6rem}.pair,.head{display:grid;grid-template-columns:1.2rem 1fr 1fr;gap:.1rem 1rem}.pair{cursor:pointer}
 .head{font-weight:600;font-size:.9rem;color:var(--soft)}.note{grid-column:2/-1}.tag{display:none;color:var(--soft);font-size:.8rem}
@@ -419,19 +424,40 @@ def make_server(service, port, host="", jobs=None):
     return Server((host, port), Handler)
 
 
+def health_row(kind, path):
+    # Only the folder identifies the title. Ignore tags in filenames.
+    tag = re.search(r"\{tmdb-([0-9]+)\}", path.partition("/")[0], re.I)
+    media = "shows" if kind == "tv" else "movies"
+    links = []
+    for label, base in (("ThePosterDB", "https://theposterdb.com/posters"),
+                        ("Mediux", f"https://mediux.io/{media}")):
+        if tag:
+            links.append(f'<a href="{base}/{tag[1]}" target="_blank" rel="noopener noreferrer">{label}</a>')
+        else:
+            links.append(f'<button disabled title="No TMDB ID in folder name">{label}</button>')
+    return f'<li class=finding><span>{escape(path)}</span><span class=sources>{"".join(links)}</span></li>'
+
+
 def maintenance_page(service, tab, hidden, locked, busy):
     out = [f"<h2>{PAGES[tab]}</h2>"]
     if tab == "health":
         out.append(f'<form method=post action=/health-scan>{hidden}<button class=main>Check artwork now</button></form>'
-                   '<p class=soft>Weekly read-only check of TV and movie assets. Collection names and actual episode availability are not verified.</p>')
+                   '<p class=soft>Weekly read-only check of TV and movie assets. Collection names and actual episode availability are not verified. Greyed-out buttons mean the folder has no TMDB ID.</p>')
         report = json.loads(service.store.state("health") or "{}")
         if not report:
             return "".join(out + ["<p>No completed check yet.</p>"])
         out.append(f'<p>{report["at"]} · {report["folders"]:,} folders · {report["images"]:,} images · {report["count"]:,} findings</p>')
         for label, paths in sorted(report["issues"].items()):
-            out.append(f"<details><summary>{escape(label)} ({len(paths)})</summary><ul>")
-            out.extend(f"<li>{escape(path)}</li>" for path in paths)
-            out.append("</ul></details>")
+            out.append(f"<details><summary>{escape(label)} ({len(paths)})</summary>")
+            for kind, title in (("tv", "TV shows"), ("movies", "Movies")):
+                entries = [p.partition("/")[2] for p in paths if p.partition("/")[0] == kind]
+                if not entries:
+                    continue
+                out.append(f'<h3 class=health-group>{title} ({len(entries)})</h3><ul>')
+                out.extend(health_row(kind, path) if path else f"<li>{TABS[kind]} unavailable</li>"
+                           for path in entries)
+                out.append("</ul>")
+            out.append("</details>")
     else:
         restore = tab == "restore"
         out.append(f"<p>Restore replaces the current image and backs it up for {service.s.keep_days} days. "
