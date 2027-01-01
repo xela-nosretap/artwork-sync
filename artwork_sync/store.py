@@ -18,6 +18,7 @@ create table if not exists review_files (
   review integer, role text, path text, primary key (review, role));
 create table if not exists log (
   id integer primary key, at text, level text, message text);
+create table if not exists failures (path text primary key, reason text, at text);
 create table if not exists queue (id integer primary key autoincrement, payload text);
 create table if not exists intake (path text primary key, signature text, position integer,
   errors integer, attempts integer, retry real);

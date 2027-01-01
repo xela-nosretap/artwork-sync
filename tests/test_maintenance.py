@@ -1,0 +1,126 @@
+import json
+import time
+from unittest.mock import patch
+
+from artwork_sync import maintenance as m
+from artwork_sync.jobs import Jobs
+from artwork_sync.notify import Reminder
+from artwork_sync.service import Refused
+from artwork_sync.web import render
+from tests.test_artwork import Base, picture
+
+
+class Maintenance(Base):
+    def setUp(self):
+        super().setUp()
+        self.jobs = Jobs(self.service)
+        self.addCleanup(self.jobs.stop, 2)
+
+    def page(self, tab):
+        return render(self.service, "token", self.jobs, tab=tab).decode()
+
+    def test_health(self):
+        self.asset("tv/Missing (2020)/S1E1.webp", b"broken")
+        self.asset("tv/Missing (2020)/background.png", picture())
+        self.asset("tv/Missing (2020)/background.jpg", picture(fmt="JPEG"))
+        self.asset("movies/A & B/poster.gif")
+        (self.s.assets / "tv/Empty").mkdir()
+        before = self.tree()
+        result = m.scan(self.service)
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(result["images"], 3)
+        self.assertEqual(set(result["issues"]), {
+            "Unexpected image names", "Unreadable images", "Unexpected dimensions",
+            "Duplicate roles", "Missing main posters", "Unsupported format",
+            "No certain library match", "Empty folders"})
+        self.assertIn("A &amp; B", self.page("health"))
+        self.assertEqual(json.loads(self.service.store.state("health")), result)
+        self.assertIsNone(Reminder(self.service).message())
+
+    def test_schedule(self):
+        with patch.object(m, "scan", wraps=m.scan) as scan:
+            m.schedule(self.service)
+            for _ in range(100):
+                if not self.service.health_progress:
+                    break
+                time.sleep(.01)
+            m.schedule(self.service)
+            self.assertEqual(scan.call_count, 1)
+
+    def test_restore(self):
+        old = picture(fmt="WEBP")
+        new = picture(fmt="WEBP", colour="blue")
+        self.asset("movies/IT (2017)/poster.webp", old)
+        self.service._save("movies", "IT (2017)", "poster", new)
+        key = next(m.inventory(self.service, "restore"))[0]
+        self.assertIn("/backup?key=" + key, self.page("restore"))
+        self.s.report_only = True
+        with self.assertRaises(Refused):
+            m.recover(self.service, "restore", key)
+        self.s.report_only = False
+        m.recover(self.service, "restore", key)
+        self.assertEqual((self.s.assets / "movies/IT (2017)/poster.webp").read_bytes(), old)
+        self.assertIn(new, [p.read_bytes() for p in self.service.replaced_dir.rglob("*.webp")])
+        with self.assertRaises(Refused):
+            m.recover(self.service, "restore", key)
+
+    def test_legacy_and_expiry(self):
+        path = self.service.replaced_dir / "tv/Show/poster.20250101-123456.webp"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(picture(fmt="WEBP"))
+        key = next(m.inventory(self.service, "restore"))[0]
+        with self.assertRaises(Refused):
+            m.recover(self.service, "restore", key)
+        path.unlink()
+        with self.assertRaises(Refused):
+            m.recover(self.service, "restore", key)
+
+    def test_retry(self):
+        path = self.s.incoming / "tv/A & B.png"
+        path.write_bytes(b"bad")
+        self.poll()
+        self.assertIn("A &amp; B.png", self.page("retry"))
+        self.assertIn("1 image(s) failed", self.page("retry"))
+        key = next(m.inventory(self.service, "retry"))[0]
+        path.write_bytes(b"other")
+        self.s.is_quiet = lambda: True
+        with self.assertRaises(Refused):
+            m.recover(self.service, "retry", key)
+        self.s.is_quiet = lambda: False
+        job = self.jobs.submit("retry", [key])
+        for _ in range(100):
+            if job.state == "done":
+                break
+            time.sleep(.01)
+        self.assertIn("Returned", job.message)
+        self.assertEqual({p.read_bytes() for p in self.s.incoming.rglob("*.png")}, {b"other", b"bad"})
+        self.assertFalse(list(m.inventory(self.service, "retry")))
+
+    def test_http_restore(self):
+        import re
+        import threading
+        from urllib.parse import urlencode
+        from urllib.request import urlopen
+        from artwork_sync.web import make_server
+
+        old = picture(fmt="WEBP")
+        self.asset("movies/IT (2017)/poster.webp", old)
+        self.service._save("movies", "IT (2017)", "poster", picture(fmt="WEBP", colour="red"))
+        server = make_server(self.service, 0, "127.0.0.1", self.jobs)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        with urlopen(base + "/?tab=restore") as response:
+            page = response.read().decode()
+        token = re.search('name="token" value="([^"]+)"', page)[1]
+        key = re.search('name=key value="([^"]+)"', page)[1]
+        with urlopen(base + "/backup?key=" + key + "&full=1") as response:
+            self.assertEqual(response.read(), old)
+        with urlopen(base + "/restore", urlencode(dict(token=token, tab="restore", key=key)).encode()) as response:
+            self.assertIn("tab=restore", response.url)
+        for _ in range(100):
+            if not self.jobs.unfinished():
+                break
+            time.sleep(.01)
+        self.assertEqual((self.s.assets / "movies/IT (2017)/poster.webp").read_bytes(), old)

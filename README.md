@@ -53,6 +53,27 @@ Tests: `pip install -r requirements.txt && python -m unittest discover -s tests 
 - Startup checks for missing and untracked review files and interrupted
   renames. Check Recent activity for anything needing manual attention.
 
+## Maintenance tabs
+
+**Health** checks TV and movie artwork after the first polling interval outside
+quiet time and every seven days after a completed scan. Use **Check artwork now**
+for an extra scan. It reads and decodes the images in a background thread and
+keeps the latest report. Large libraries can take time and generate disk reads.
+The checks cover filenames, season and episode number formatting, unreadable
+images, unexpected shapes, duplicate roles, missing main posters, empty folders
+and uncertain library matches. The app has no collection catalogue or individual
+episode inventory. Findings are suggestions only. Existing Apprise reminders
+include the latest totals, and health findings alone do not trigger a message.
+
+**Restore** previews retained backups, including older timestamp-only filenames.
+Restoring saves the current artwork first. If the folder has moved, or the image
+has changed since the page loaded, the action stops. Reload to see fresh entries.
+
+**Failed imports** lists retained originals and failure information where available.
+**Retry import** submits the entire original for normal processing after the usual
+settling period. This can replace artwork again. For damaged files, correct the
+original before retrying. Both recovery actions respect report-only and quiet time.
+
 ## Shell scripts
 
 `processplex.sh` is the original version, run by hand on a Mac.

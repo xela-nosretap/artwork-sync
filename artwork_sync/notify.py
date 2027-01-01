@@ -72,6 +72,9 @@ class Reminder:
         renames = store.one("select count(*) n from renames where status='pending'")["n"]
         if renames:
             lines += ["", f"Folder renames waiting for approval: {renames}"]
+        health = json.loads(store.state("health") or "{}")
+        if health:
+            lines += ["", f"Health: {health['count']} findings across {health['images']} images"]
         if self.s.page_url:
             lines += ["", self.s.page_url]
         if not reviews:

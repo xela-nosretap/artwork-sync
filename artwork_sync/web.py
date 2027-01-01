@@ -5,6 +5,7 @@ import hmac
 import io
 import json
 import logging
+import re
 import secrets
 import sys
 from datetime import datetime, timedelta
@@ -16,11 +17,12 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from PIL import Image
 
 from .jobs import Jobs
+from . import maintenance
 from .notify import send_test
 from .service import Refused
 
 TABS = {"tv": "Sonarr", "movies": "Radarr"}
-PAGES = {**TABS, "activity": "Recent activity", "settings": "Settings"}
+PAGES = {**TABS, "health": "Health", "restore": "Restore", "retry": "Failed imports", "activity": "Recent activity", "settings": "Settings"}
 ACTIVITY_SHOWN = 1000
 THUMBS_SHOWN = 12
 
@@ -79,7 +81,7 @@ if(box.dataset.busy)setTimeout(look,1000);
 def status(service, jobs):
     """Return a line describing current work, or an empty string."""
     unfinished = jobs.unfinished()
-    text = service.activity or (unfinished[0].label if unfinished else "")
+    text = service.activity or (unfinished[0].label if unfinished else service.health_progress)
     if not text:
         return ""
     waiting = sum(j.state == "waiting" for j in unfinished)
@@ -91,8 +93,11 @@ def review_image(service, review, role, full=False):
     row = service.store.one("select path from review_files where review=? and role=?", review, role)
     if not row:
         return None
+    return image_bytes(service.review_dir / row["path"], full)
+
+
+def image_bytes(path, full):
     try:
-        path = service.review_dir / row["path"]
         if full:
             return path.read_bytes()
         with Image.open(path) as image:
@@ -205,12 +210,14 @@ def render(service, token, jobs, message="", tab="tv", nonce=""):
         current = " aria-current=page" if kind == tab else ""
         out.append(f'<a href="/?tab={kind}"{current}>{name} <span class=count>{counts[kind]}'
                    '<span class=sr> to rename</span></span></a>')
-    for page in ("activity", "settings"):
+    for page in ("health", "restore", "retry", "activity", "settings"):
         current = " aria-current=page" if tab == page else ""
         out.append(f'<a href="/?tab={page}"{current}>{PAGES[page]}</a>')
     out.append("</nav>")
     hidden += f'<input type="hidden" name="tab" value="{tab}">'
     end = f"</main><script nonce={nonce}>{SCRIPT}</script></html>"
+    if tab in ("health", "restore", "retry"):
+        return "".join(out + [maintenance_page(service, tab, hidden, locked, busy_items), end]).encode()
     if tab == "activity":
         return "".join(out + [activity(service), end]).encode()
     if tab == "settings":
@@ -308,6 +315,13 @@ def make_server(service, port, host="", jobs=None):
                 return self._send(200, json.dumps({"busy": bool(text), "text": text}).encode(),
                                   "application/json")
             query = parse_qs(url.query)
+            if url.path == "/backup":
+                key = query.get("key", [""])[0]
+                path = service.previews.get(key)
+                if path and not any(p.is_symlink() for p in (path, path.parent, path.parent.parent)):
+                    image = image_bytes(path, "full" in query)
+                    if image:
+                        return self._send(200, image, "image/webp")
             if url.path == "/image":
                 review = query.get("review", [""])[0]
                 image = review_image(service, int(review), query.get("role", [""])[0], "full" in query) \
@@ -375,6 +389,14 @@ def make_server(service, port, host="", jobs=None):
                     revision = int(first("revision"))
                     args = [review, folder, revision] if action == "file" else [review, revision]
                     return jobs.submit(action, args)
+            if path == "/health-scan":
+                return maintenance.schedule(service, manual=True)
+            if path in ("/restore", "/retry"):
+                service.check_can_write()
+                key = first("key")
+                if not re.fullmatch("[0-9a-f]{64}", key):
+                    return "File changed or expired. Reload the page."
+                return jobs.submit(path[1:], [key])
             if path == "/sync":
                 if action == "restore":
                     service.restore_dismissed(first("tab"))
@@ -395,3 +417,47 @@ def make_server(service, port, host="", jobs=None):
                 super().handle_error(request, client_address)
 
     return Server((host, port), Handler)
+
+
+def maintenance_page(service, tab, hidden, locked, busy):
+    out = [f"<h2>{PAGES[tab]}</h2>"]
+    if tab == "health":
+        out.append(f'<form method=post action=/health-scan>{hidden}<button class=main>Check artwork now</button></form>'
+                   '<p class=soft>Weekly read-only check of TV and movie assets. Collection names and actual episode availability are not verified.</p>')
+        report = json.loads(service.store.state("health") or "{}")
+        if not report:
+            return "".join(out + ["<p>No completed check yet.</p>"])
+        out.append(f'<p>{report["at"]} · {report["folders"]:,} folders · {report["images"]:,} images · {report["count"]:,} findings</p>')
+        for label, paths in sorted(report["issues"].items()):
+            out.append(f"<details><summary>{escape(label)} ({len(paths)})</summary><ul>")
+            out.extend(f"<li>{escape(path)}</li>" for path in paths)
+            out.append("</ul></details>")
+    else:
+        restore = tab == "restore"
+        out.append(f"<p>Restore replaces the current image and backs it up for {service.s.keep_days} days. "
+                   "The original folder must still exist.</p>" if restore else
+                   "<p>Failed originals never expire. Retry sends the whole file back to incoming. "
+                   "Previously successful images in a zip can replace current artwork again.</p>")
+        rows = sorted(maintenance.inventory(service, tab), key=lambda r: r[-1], reverse=True)
+        if restore:
+            service.previews = {row[0]: row[1] for row in rows}
+        reasons = {r["path"]: r for r in service.store.all("select * from failures")} if not restore else {}
+        out.append(f"<p>{len(rows)} file(s)</p><ul>")
+        for key, path, kind, folder, match, _ in rows:
+            disabled = " disabled" if (tab, key) in busy else locked
+            preview = ""
+            if restore:
+                preview = (f'<div class=thumbs><a href="/backup?key={key}&amp;full=1" target=_blank rel=noopener>'
+                           f'<img loading=lazy alt="Saved version" src="/backup?key={key}"></a></div>')
+                title = f"{kind}/{folder}/{match[1]}.webp"
+                detail = re.sub(r"(....)(..)(..)-(..)(..)(..)", r"\1-\2-\3 \4:\5:\6", match[2])
+            else:
+                title = f"{kind}/{path.name}"
+                row = reasons.get(str(path))
+                detail = f"{row['at']} · {row['reason']}" if row else "See Recent activity for details"
+            button = "Restore this version" if restore else "Retry import"
+            out.append(f'<li><b>{escape(title)}</b><p class=soft>{escape(detail)}</p>'
+                       f'{preview}<form method=post action=/{tab}>{hidden}<input type=hidden name=key value="{key}">'
+                       f'<button{disabled}>{button}</button></form></li>')
+        out.append("</ul>")
+    return "".join(out)

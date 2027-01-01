@@ -45,6 +45,13 @@ class Jobs:
             def work():
                 count, messages = service.approve(args)
                 return " ".join([f"Renamed {count} folder(s)."] + messages[:3])
+        elif action in ("restore", "retry"):
+            from .maintenance import recover
+            items = [(action, args[0])]
+            label = "Restoring artwork" if action == "restore" else "Retrying import"
+
+            def work():
+                return recover(service, action, args[0])
         elif action == "sync":
             items, label = [], "Checking folder names"
 

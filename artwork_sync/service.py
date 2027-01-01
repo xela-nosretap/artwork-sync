@@ -46,6 +46,11 @@ class Service:
         self.failed_dir = settings.data / "failed"
         self.failed_dir.mkdir(exist_ok=True)
         self._batch = {}
+        self.previews = {}
+        self.health_lock = threading.Lock()
+        self.health_progress = ""
+        previous = json.loads(self.store.state("health") or "{}")
+        self.health_due = previous.get("timestamp", 0) + 7 * 86400
         self._libraries = {}
         self._seen = {}
         self._reported = {}
@@ -190,7 +195,7 @@ class Service:
             if (stat.st_size, stat.st_mtime_ns) != signature:
                 return
             self.log(f"Retries exhausted for {path.name}: {error}", "warning")
-            self._archive(path, failed=True)
+            self._archive(path, failed=True, reason=str(error))
         self.store.run("delete from intake where path=?", key)
         self._seen.pop(path, None)
 
@@ -375,11 +380,18 @@ class Service:
             if temporary.exists():
                 temporary.unlink()
 
-    def _archive(self, path, failed=False):
+    def _archive(self, path, failed=False, reason=""):
         if failed:
             directory = self.failed_dir / path.relative_to(self.s.incoming).parts[0] / uuid.uuid4().hex
             directory.mkdir(parents=True)
-            shutil.move(str(path), str(directory / path.name))
+            target = directory / path.name
+            if not reason:
+                row = self.store.one("select errors from intake where path=?", str(path))
+                reason = (f"{row['errors']} image(s) failed. Check Recent activity."
+                          if row and row["errors"] else "No usable images found")
+            self.store.run("insert or replace into failures values (?, ?, ?)", str(target),
+                           reason, self.s.now().strftime("%Y-%m-%d %H:%M"))
+            shutil.move(str(path), str(target))
             return
         stamp = self.s.now().strftime("%Y%m%d-%H%M%S")
         target, n = self.processed_dir / f"{stamp} {path.name}", 1

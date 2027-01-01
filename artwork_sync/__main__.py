@@ -7,6 +7,7 @@ import threading
 
 from .config import Settings
 from .jobs import Jobs
+from .maintenance import schedule
 from .notify import Reminder
 from .service import KINDS, Service
 from .web import make_server
@@ -52,6 +53,8 @@ def main():
         except Exception:
             logging.exception("Unexpected problem, trying again shortly")
         try:
+            if not settings.is_quiet():
+                schedule(service)
             reminder.check()
         except Exception:
             logging.exception("Could not check for reminders, trying again shortly")

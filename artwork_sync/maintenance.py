@@ -1,0 +1,175 @@
+"""Read-only asset checks and version-checked recovery actions."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import threading
+import time
+import uuid
+from collections import defaultdict
+
+from PIL import Image
+
+from . import names
+from .service import KINDS, Refused
+
+ROLE = r"poster|background|logo|square_art|Season\d{2,}(?:_background)?|S\d{2,}E\d{2,}"
+BACKUP = re.compile(rf"({ROLE})\.(\d{{8}}-\d{{6}})(?:\.[0-9a-f]{{32}})?\.webp")
+
+
+def inspect_folder(folder, kind, issues):
+    roles = set()
+    images = 0
+    entries = [p for p in folder.iterdir() if not p.name.startswith((".", "@"))]
+    if not entries:
+        issues["Empty folders"].append(f"{kind}/{folder.name}")
+        return 0
+    for path in entries:
+        label = f"{kind}/{folder.name}/{path.name}"
+        if path.is_symlink() or not path.is_file():
+            issues["Nested folders or links"].append(label)
+            continue
+        if path.suffix.lower() not in names.IMAGE_EXTENSIONS:
+            if path.suffix.lower() in (".avif", ".gif", ".tiff", ".bmp", ".heic", ".svg"):
+                issues["Unsupported format"].append(label)
+            continue
+        images += 1
+        role = path.stem
+        if not re.fullmatch(ROLE, role) or (kind == "movies" and role.startswith("S")):
+            issues["Unexpected image names"].append(label)
+        else:
+            if role in roles:
+                issues["Duplicate roles"].append(label)
+            roles.add(role)
+        try:
+            with Image.open(path) as image:
+                image.load()
+                w, h = image.size
+                if image.format not in ("JPEG", "PNG", "WEBP"):
+                    issues["Unsupported format"].append(label)
+                if ((role == "poster" or re.fullmatch(r"Season\d+", role)) and w > h
+                        or role.endswith("background") and h > w
+                        or role == "square_art" and w != h):
+                    issues["Unexpected dimensions"].append(f"{label} ({w} × {h})")
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            issues["Unreadable images"].append(label)
+    if "poster" not in roles:
+        issues["Missing main posters"].append(f"{kind}/{folder.name}")
+    return images
+
+
+def scan(service):
+    issues = defaultdict(list)
+    images = folders = 0
+    for kind in KINDS:
+        try:
+            lib = service._loader(kind, service.s)
+        except Exception:
+            lib = None
+            issues["Library check unavailable"].append(kind)
+        root = service.s.assets / kind
+        for folder in sorted(root.iterdir()):
+            if folder.name.startswith((".", "@")) or folder.is_symlink() or not folder.is_dir():
+                continue
+            folders += 1
+            service.health_progress = f"Checking artwork · {folders} folders · {images} images"
+            name = names.nfc(folder.name)
+            parsed = names.parse_folder(name)
+            if lib and name not in lib.by_folder and parsed.year and not parsed.edition:
+                if not lib.match(parsed.title, parsed.year, parsed.tmdb).item:
+                    issues["No certain library match"].append(f"{kind}/{name}")
+            try:
+                images += inspect_folder(folder, kind, issues)
+            except OSError:
+                issues["Unreadable folders"].append(f"{kind}/{name}")
+    result = dict(at=service.s.now().strftime("%Y-%m-%d %H:%M"), timestamp=time.time(),
+                  images=images, folders=folders, issues=issues, count=sum(map(len, issues.values())))
+    service.store.set_state("health", json.dumps(result))
+    service.log(f"Health check: {images} images, {result['count']} findings")
+    return result
+
+
+def schedule(service, manual=False):
+    with service.health_lock:
+        if service.health_progress:
+            return "Health check already running."
+        if not manual and time.time() < service.health_due:
+            return
+        service.health_progress = "Starting health check"
+
+    def run():
+        try:
+            scan(service)
+            service.health_due = time.time() + 7 * 86400
+        except Exception as error:
+            service.health_due = time.time() + 3600
+            service.log(f"Health check failed: {error}", "warning")
+        finally:
+            service.health_progress = ""
+
+    threading.Thread(target=run, name="health", daemon=True).start()
+    return "Health check started."
+
+
+def inventory(service, action):
+    root = service.replaced_dir if action == "restore" else service.failed_dir
+    for path in root.glob("*/*/*"):
+        kind, folder, name = path.relative_to(root).parts
+        if kind not in KINDS or any(p.is_symlink() for p in (path, path.parent, path.parent.parent)):
+            continue
+        match = BACKUP.fullmatch(name)
+        if action == "restore" and not match:
+            continue
+        try:
+            if not path.is_file():
+                continue
+            stat = path.stat()
+        except OSError:
+            continue
+        version = f"{path}:{stat.st_mtime_ns}:{stat.st_size}:{stat.st_ino}"
+        if action == "restore":
+            current = service.s.assets / kind / folder / f"{match[1]}.webp"
+            try:
+                live = current.lstat()
+                version += f":{live.st_ino}:{live.st_mtime_ns}:{live.st_size}"
+            except FileNotFoundError:
+                pass
+        key = hashlib.sha256(version.encode()).hexdigest()
+        yield key, path, kind, folder, match, stat.st_mtime
+
+
+def recover(service, action, key):
+    with service.lock:
+        service.check_can_write()
+        entry = next((e for e in inventory(service, action) if e[0] == key), None)
+        if not entry:
+            raise Refused("File changed or expired. Reload the page.")
+        _, path, kind, folder, match, _ = entry
+        if action == "restore":
+            target = service.s.assets / kind / names.safe_folder(folder)
+            if target.is_symlink() or not target.is_dir():
+                raise Refused("Original folder missing or renamed. Check the destination manually.")
+            role = match[1]
+            if (target / f"{role}.webp").is_symlink():
+                raise Refused("Cannot restore over a symbolic link.")
+            data = service.to_webp(path.read_bytes())
+            service._save(kind, folder, role, data)
+            return f"Restored {kind}/{folder}/{role}.webp"
+        # Each retry has its own directory so identical filenames cannot collide.
+        directory = service.s.incoming / kind / key
+        if directory.is_symlink() or (directory / path.name).exists():
+            raise Refused("Retry destination already exists. Check incoming before retrying.")
+        directory.mkdir(exist_ok=True)
+        temporary = directory / (".copying-" + uuid.uuid4().hex)
+        try:
+            with temporary.open("xb") as out, path.open("rb") as src:
+                shutil.copyfileobj(src, out)
+            service.check_can_write()
+            temporary.rename(directory / path.name)
+            path.unlink()
+        finally:
+            temporary.unlink(missing_ok=True)
+        service.store.run("delete from failures where path=?", str(path))
+        return f"Returned {path.name} to incoming/{kind} for the next scan."
