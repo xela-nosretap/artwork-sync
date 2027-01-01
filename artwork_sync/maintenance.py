@@ -60,6 +60,34 @@ def inspect_folder(folder, kind, issues):
     return images
 
 
+def health_report(store):
+    """Apply preferences to the last completed scan without changing its raw data."""
+    report = json.loads(store.state("health") or "{}")
+    if not report:
+        return report
+    hidden = {tuple(row) for row in store.all("select label,path from ignored_health")}
+    active, ignored = defaultdict(list), defaultdict(list)
+    for label, paths in report["issues"].items():
+        for path in paths:
+            group = ignored if (label, path) in hidden else active
+            group[label].append(path)
+    report.update(issues=active, ignored=ignored, count=sum(map(len, active.values())))
+    return report
+
+
+def change_ignore(store, label, path, action):
+    report = json.loads(store.state("health") or "{}")
+    if path not in report.get("issues", {}).get(label, []):
+        raise Refused("This finding is no longer in the latest scan.")
+    if action == "ignore":
+        store.run("insert or ignore into ignored_health values (?,?)", label, path)
+        return "Finding ignored."
+    if action == "unignore":
+        store.run("delete from ignored_health where label=? and path=?", label, path)
+        return "Finding restored."
+    raise Refused("Unknown health action.")
+
+
 def scan(service):
     issues = defaultdict(list)
     images = folders = 0

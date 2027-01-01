@@ -65,6 +65,8 @@ and uncertain library matches. The app has no collection catalogue or individual
 episode inventory. Findings are suggestions only. Existing Apprise reminders
 include the latest totals, and health findings alone do not trigger a message.
 
+Use **Ignore** to move a finding to **Ignored** and exclude it from Health totals and reminders. **Un-ignore** restores it. Preferences persist by issue type and reported path across scans and restarts. Only findings in the latest scan are shown.
+
 **Restore** previews retained backups, including older timestamp-only filenames.
 Restoring saves the current artwork first. If the folder has moved, or the image
 has changed since the page loaded, the action stops. Reload to see fresh entries.

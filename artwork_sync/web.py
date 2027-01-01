@@ -70,7 +70,30 @@ for(const section of sections){
     if(!section.open)return;
     for(const other of sections)if(other!==section)other.open=false;
     // Closing a long section above can move the newly opened heading off screen.
-    if(section.getBoundingClientRect().top<0)section.scrollIntoView({block:'start'});
+    if(section.dataset.returnY){
+      scrollTo(0,Number(section.dataset.returnY));
+      delete section.dataset.returnY;
+    }else if(section.getBoundingClientRect().top<0)section.scrollIntoView({block:'start'});
+  });
+}
+// Return to the same list after a decision, even on long reports.
+const key='health-return';
+if(sections.length){
+  const saved=sessionStorage.getItem(key);
+  sessionStorage.removeItem(key);
+  if(saved){
+    const [name,y]=JSON.parse(saved);
+    for(const section of sections){
+      if(section.querySelector('summary').textContent.startsWith(name+' (')){
+        section.dataset.returnY=y;
+        section.open=true;
+      }
+    }
+  }
+  document.addEventListener('submit',event=>{
+    if(event.target.getAttribute('action')!='/health-ignore')return;
+    const title=event.target.closest('details').querySelector('summary').textContent;
+    sessionStorage.setItem(key,JSON.stringify([title.slice(0,title.lastIndexOf(' (')),scrollY]));
   });
 }
 const box=document.getElementById('working');let touched=false;
@@ -221,7 +244,7 @@ def render(service, token, jobs, message="", tab="tv", nonce=""):
 
     counts = {kind: service.store.one(
         "select count(*) n from renames where status='pending' and kind=?", kind)["n"] for kind in TABS}
-    report = json.loads(service.store.state("health") or "{}")
+    report = maintenance.health_report(service.store)
     counts["health"] = report.get("count", 0)
     rows = []
     for action in ("restore", "retry"):
@@ -415,6 +438,8 @@ def make_server(service, port, host="", jobs=None):
                     revision = int(first("revision"))
                     args = [review, folder, revision] if action == "file" else [review, revision]
                     return jobs.submit(action, args)
+            if path == "/health-ignore":
+                return maintenance.change_ignore(service.store, first("label"), first("path"), action)
             if path == "/health-scan":
                 return maintenance.schedule(service, manual=True)
             if path in ("/restore", "/retry"):
@@ -445,7 +470,13 @@ def make_server(service, port, host="", jobs=None):
     return Server((host, port), Handler)
 
 
-def health_row(kind, path):
+def health_row(kind, path, label, hidden, ignored):
+    full = f"{kind}/{path}" if path else kind
+    action, caption = ("unignore", "Un-ignore") if ignored else ("ignore", "Ignore")
+    form = (f'<form method=post action=/health-ignore>{hidden}'
+            f'<input type=hidden name=label value="{escape(label)}">'
+            f'<input type=hidden name=path value="{escape(full)}">'
+            f'<button name=action value={action}>{caption}</button></form>')
     # Only the folder identifies the title. Ignore tags in filenames.
     tag = re.search(r"\{tmdb-([0-9]+)\}", path.partition("/")[0], re.I)
     media = "shows" if kind == "tv" else "movies"
@@ -456,7 +487,21 @@ def health_row(kind, path):
             links.append(f'<a href="{base}/{tag[1]}" target="_blank" rel="noopener noreferrer">{label}</a>')
         else:
             links.append(f'<button disabled title="No TMDB ID in folder name">{label}</button>')
-    return f'<li class=finding><span>{escape(path)}</span><span class=sources>{"".join(links)}</span></li>'
+    if not path:
+        path = f"{TABS[kind]} unavailable"
+        links.clear()
+    return f'<li class=finding><span>{escape(path)}</span><span class=sources>{"".join(links)}{form}</span></li>'
+
+
+def health_groups(label, paths, hidden, ignored=False):
+    out = []
+    for kind, title in (("tv", "TV shows"), ("movies", "Movies")):
+        entries = [p.partition("/")[2] for p in paths if p.partition("/")[0] == kind]
+        if entries:
+            out.append(f'<h3 class=health-group>{title} ({len(entries)})</h3><ul>')
+            out.extend(health_row(kind, path, label, hidden, ignored) for path in entries)
+            out.append("</ul>")
+    return "".join(out)
 
 
 def maintenance_page(service, tab, hidden, locked, busy, report, rows):
@@ -469,15 +514,17 @@ def maintenance_page(service, tab, hidden, locked, busy, report, rows):
         out.append(f'<p>{report["at"]} · {report["folders"]:,} folders · {report["images"]:,} images · {report["count"]:,} findings</p>')
         for label, paths in sorted(report["issues"].items()):
             out.append(f"<details class=health-section name=health-issues><summary>{escape(label)} ({len(paths)})</summary>")
-            for kind, title in (("tv", "TV shows"), ("movies", "Movies")):
-                entries = [p.partition("/")[2] for p in paths if p.partition("/")[0] == kind]
-                if not entries:
-                    continue
-                out.append(f'<h3 class=health-group>{title} ({len(entries)})</h3><ul>')
-                out.extend(health_row(kind, path) if path else f"<li>{TABS[kind]} unavailable</li>"
-                           for path in entries)
-                out.append("</ul>")
+            out.append(health_groups(label, paths, hidden))
             out.append("</details>")
+        ignored = report["ignored"]
+        total = sum(map(len, ignored.values()))
+        out.append(f"<details class=health-section name=health-issues><summary>Ignored ({total})</summary>")
+        if not total:
+            out.append("<p>No ignored findings in this scan.</p>")
+        for label, paths in sorted(ignored.items()):
+            out.append(f"<h3>{escape(label)} ({len(paths)})</h3>")
+            out.append(health_groups(label, paths, hidden, ignored=True))
+        out.append("</details>")
     else:
         restore = tab == "restore"
         out.append(f"<p>Restore replaces the current image and backs it up for {service.s.keep_days} days. "

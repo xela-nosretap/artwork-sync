@@ -36,7 +36,7 @@ class Maintenance(Base):
         page = self.page("health")
         self.assertIn("A &amp; B", page)
         self.assertEqual(page.count("<details class=health-section name=health-issues>"),
-                         len(result["issues"]))
+                         len(result["issues"]) + 1)
         self.assertIn(".health-section>summary{position:sticky;top:0", page)
         self.assertEqual(json.loads(self.service.store.state("health")), result)
         self.assertIsNone(Reminder(self.service).message())
@@ -164,3 +164,39 @@ class Maintenance(Base):
             self.assertIn("Failed imports <span class=count>1<", page)
         next(self.service.failed_dir.rglob("*.png")).unlink()
         self.assertIn("Failed imports <span class=count>0<", self.page("tv"))
+
+    def test_ignore_health_http(self):
+        import re
+        import threading
+        from urllib.parse import urlencode
+        from urllib.request import urlopen
+        from artwork_sync.web import make_server
+
+        path = 'tv/A & B/bad.png'
+        self.asset(path, b"bad")
+        count = m.scan(self.service)["count"]
+        label = "Unreadable images"
+        server = make_server(self.service, 0, "127.0.0.1", self.jobs)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        with urlopen(base + "/?tab=health") as response:
+            token = re.search('name="token" value="([^"]+)"', response.read().decode())[1]
+
+        def post(action):
+            data = urlencode(dict(tab="health", token=token, action=action, label=label, path=path))
+            with urlopen(base + "/health-ignore", data.encode()) as response:
+                return response.read().decode()
+
+        self.assertIn("Ignored (1)", post("ignore"))
+        m.scan(self.service)
+        page = post("ignore")
+        self.assertIn(f"Health <span class=count>{count-1}<", self.page("movies"))
+        active, ignored = page.split("Ignored (1)")
+        self.assertIn("Unexpected image names", active)
+        self.assertNotIn(label, active)
+        self.assertIn(label, ignored)
+        self.assertIn("Un-ignore", ignored)
+        self.assertIn("Ignored (0)", post("unignore"))
+        self.assertIn(f"Health <span class=count>{count}<", self.page("movies"))

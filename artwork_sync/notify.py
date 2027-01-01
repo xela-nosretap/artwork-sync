@@ -7,6 +7,8 @@ import time
 import urllib.error
 import urllib.request
 
+from .maintenance import health_report
+
 TIMEOUT = 120  # Apprise can be slow to wake up
 RETRY_SECONDS = 900
 TITLES_SHOWN = 10
@@ -72,7 +74,7 @@ class Reminder:
         renames = store.one("select count(*) n from renames where status='pending'")["n"]
         if renames:
             lines += ["", f"Folder renames waiting for approval: {renames}"]
-        health = json.loads(store.state("health") or "{}")
+        health = health_report(store)
         if health:
             lines += ["", f"Health: {health['count']} findings across {health['images']} images"]
         if self.s.page_url:
