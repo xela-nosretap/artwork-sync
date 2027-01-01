@@ -1,6 +1,7 @@
 """A small page for approvals. It has no login, so keep it on your own network."""
 from __future__ import annotations
 
+import hashlib
 import hmac
 import io
 import json
@@ -117,6 +118,8 @@ if(titles.length){
   if(y)scrollTo(0,Number(y));
   document.addEventListener('submit',()=>sessionStorage.setItem('restore-y',scrollY));
 }
+for(const form of document.querySelectorAll('form[data-confirm]'))
+  form.addEventListener('submit',event=>{if(!confirm(form.dataset.confirm))event.preventDefault()});
 const box=document.getElementById('working');let touched=false;
 addEventListener('input',()=>touched=true);
 async function look(){
@@ -469,6 +472,14 @@ def make_server(service, port, host="", jobs=None):
                 if not re.fullmatch("[0-9a-f]{64}", key):
                     return "File changed or expired. Reload the page."
                 return jobs.submit(path[1:], [key])
+            if path == "/restore-all":
+                service.check_can_write()
+                kind, _, folder = first("title").partition("/")
+                entries = [e for e in maintenance.inventory(service, "restore") if e[2:4] == (kind, folder)]
+                keys = [e[0] for e in maintenance.restorable(service, entries)]
+                if not keys or title_version(keys) != first("version"):
+                    return "Files changed or expired. Reload the page."
+                return jobs.submit("restore-all", keys)
             if path == "/sync":
                 if action == "restore":
                     service.restore_dismissed(first("tab"))
@@ -564,11 +575,16 @@ def maintenance_page(service, tab, hidden, locked, busy, report, rows):
     return "".join(out)
 
 
+def title_version(keys):
+    """Shows whether a title's backups are still those the page listed."""
+    return hashlib.sha256("".join(sorted(keys)).encode()).hexdigest()
+
+
 def restore_groups(service, hidden, locked, busy, rows):
     """Backups by TV shows and movies, then by title. Rows arrive newest first."""
     service.previews = {row[0]: row[1] for row in rows}
     out = [f"<p>Restore replaces the current image and backs it up for {service.s.keep_days} days. "
-           "The original folder must still exist.</p>"]
+           "The original folder must still exist. Restore all puts back the most recent saved version of each image, leaving out any you have already restored.</p>"]
     if not rows:
         out.append("<p class=soft>No replaced artwork is saved.</p>")
     when = lambda stamp: f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]} {stamp[9:11]}:{stamp[11:13]}"
@@ -599,7 +615,16 @@ def restore_groups(service, hidden, locked, busy, rows):
             group = escape(f"{kind}/{folder}")
             count = f"{len(entries)} image{'' if len(entries) == 1 else 's'}"
             out.append(f'<details class=title data-key="{group}"><summary>{escape(folder)} '
-                       f'<span class=soft>({count}, latest {latest})</span></summary><ul class=cards>')
+                       f'<span class=soft>({count}, latest {latest})</span></summary>')
+            keys = [row[0] for row in maintenance.restorable(service, entries)]
+            if len(keys) > 1:
+                disabled = " disabled" if any(("restore", key) in busy for key in keys) else locked
+                ask = escape(f"Restore the previous version of {len(keys)} images for {folder}?")
+                out.append(f'<form method=post action=/restore-all data-confirm="{ask}">{hidden}'
+                           f'<input type=hidden name=title value="{group}">'
+                           f'<input type=hidden name=version value="{title_version(keys)}">'
+                           f'<button{disabled}>Restore all {len(keys)}</button></form>')
+            out.append("<ul class=cards>")
             out.extend(cards(folder, entries[:BACKUPS_SHOWN]))
             out.append("</ul>")
             more = entries[BACKUPS_SHOWN:]

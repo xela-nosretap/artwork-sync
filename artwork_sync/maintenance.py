@@ -176,6 +176,69 @@ def inventory(service, action):
         yield key, path, kind, folder, match, stat.st_mtime
 
 
+def live_id(service, kind, folder, role):
+    """Identify the current image. This survives a folder rename."""
+    try:
+        live = (service.s.assets / kind / folder / f"{role}.webp").lstat()
+    except OSError:
+        return None
+    return f"{kind}:{role}:{live.st_mtime_ns}:{live.st_size}"
+
+
+def restorable(service, entries):
+    """The newest backup of each image in one folder, without images already put back.
+
+    Restoring an image backs up the one it replaced, so without that check
+    a second go would bring back the artwork that was just undone.
+    """
+    newest = {}
+    for entry in sorted(entries, key=lambda e: e[5], reverse=True):
+        newest.setdefault(entry[4][1], entry)
+    done = {row["live"] for row in service.store.all("select live from restored")}
+    return [e for role, e in sorted(newest.items()) if live_id(service, *e[2:4], role) not in done]
+
+
+def restore_entry(service, entry):
+    _, path, kind, folder, match, _ = entry
+    target = service.s.assets / kind / names.safe_folder(folder)
+    if target.is_symlink() or not target.is_dir():
+        raise Refused("Original folder missing or renamed. Check the destination manually.")
+    role = match[1]
+    if (target / f"{role}.webp").is_symlink():
+        raise Refused("Cannot restore over a symbolic link.")
+    service._save(kind, folder, role, service.to_webp(path.read_bytes()))
+    live = live_id(service, kind, folder, role)
+    if live:
+        service.store.run("insert or ignore into restored values (?)", live)
+    return f"Restored {kind}/{folder}/{role}.webp"
+
+
+def recover_all(service, keys):
+    """Restore the chosen backups of one title. One bad image doesn't stop the rest."""
+    with service.lock:
+        service.check_can_write()
+        wanted = set(keys)
+        entries = [e for e in inventory(service, "restore") if e[0] in wanted]
+        if not entries:
+            raise Refused("Files changed or expired. Reload the page.")
+        failed = []
+        for entry in entries:
+            # Stops here if Kometa's quiet time begins. The queue carries on afterwards.
+            service.check_can_write()
+            try:
+                restore_entry(service, entry)
+            except (Refused, OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
+                service.check_can_write()
+                failed.append(entry[4][1])
+                service.log(f"Could not restore {entry[2]}/{entry[3]}/{entry[4][1]}: {error}", "warning")
+        message = f"Restored {len(entries) - len(failed)} image(s) for {entries[0][3]}."
+        if failed:
+            message += f" {len(failed)} could not be restored. Check Recent activity."
+        if len(wanted) > len(entries):
+            message += f" Skipped {len(wanted) - len(entries)} that had changed or expired."
+        return message
+
+
 def recover(service, action, key):
     with service.lock:
         service.check_can_write()
@@ -184,15 +247,7 @@ def recover(service, action, key):
             raise Refused("File changed or expired. Reload the page.")
         _, path, kind, folder, match, _ = entry
         if action == "restore":
-            target = service.s.assets / kind / names.safe_folder(folder)
-            if target.is_symlink() or not target.is_dir():
-                raise Refused("Original folder missing or renamed. Check the destination manually.")
-            role = match[1]
-            if (target / f"{role}.webp").is_symlink():
-                raise Refused("Cannot restore over a symbolic link.")
-            data = service.to_webp(path.read_bytes())
-            service._save(kind, folder, role, data)
-            return f"Restored {kind}/{folder}/{role}.webp"
+            return restore_entry(service, entry)
         # Each retry has its own directory so identical filenames cannot collide.
         directory = service.s.incoming / kind / key
         if directory.is_symlink() or (directory / path.name).exists():

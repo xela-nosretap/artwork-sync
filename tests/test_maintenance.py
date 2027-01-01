@@ -91,6 +91,73 @@ class Maintenance(Base):
         self.assertEqual(page.count("<details"), page.count("</details>"))
         self.assertEqual(page.count("name=key value="), 15)
 
+    def test_restore_all(self):
+        import re
+        import threading
+        from urllib.parse import urlencode
+        from urllib.request import urlopen
+        from artwork_sync.web import make_server
+
+        folder = self.s.assets / "tv/A & B (2000)"
+        roles = ["poster", "S01E01", "S01E02"]
+        old, new = picture(fmt="WEBP"), picture(fmt="WEBP", colour="blue")
+        for role in roles:
+            self.asset(f"tv/A & B (2000)/{role}.webp", picture(fmt="WEBP", colour="green"))
+            self.service._save("tv", folder.name, role, old)
+            time.sleep(.01)
+            self.service._save("tv", folder.name, role, new)
+        self.asset("movies/IT (2017)/poster.webp", old)
+        self.service._save("movies", "IT (2017)", "poster", new)
+        live = lambda: [(folder / f"{r}.webp").read_bytes() for r in roles]
+        rows = lambda: [e for e in m.inventory(self.service, "restore") if e[2] == "tv"]
+
+        # One put back by hand stays put back.
+        first = next(e for e in m.restorable(self.service, rows()) if e[4][1] == "S01E01")
+        m.recover(self.service, "restore", first[0])
+        self.assertEqual(live(), [new, old, new])
+
+        server = make_server(self.service, 0, "127.0.0.1", self.jobs)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        page = self.page("restore")
+        self.assertEqual(page.count("action=/restore-all"), 1)
+        self.assertIn("Restore all 2<", page)
+        with urlopen(base + "/?tab=restore") as response:
+            token = re.search('name="token" value="([^"]+)"', response.read().decode())[1]
+        version = re.search('name=version value="([^"]+)"', page)[1]
+        form = dict(token=token, tab="restore", title="tv/A & B (2000)")
+        post = lambda v: urlopen(base + "/restore-all", urlencode(dict(form, version=v)).encode()).read()
+        self.assertIn(b"Files changed or expired", post("0" * 64))
+        self.assertEqual(live(), [new, old, new])
+        post(version)
+        for _ in range(200):
+            if not self.jobs.unfinished():
+                break
+            time.sleep(.01)
+        self.assertEqual(live(), [old, old, old])
+        self.assertEqual((self.s.assets / "movies/IT (2017)/poster.webp").read_bytes(), new)
+        self.assertNotIn("action=/restore-all", self.page("restore"))
+
+        # New artwork afterwards can be undone again.
+        for role in roles:
+            self.service._save("tv", folder.name, role, new)
+        self.assertEqual(len(m.restorable(self.service, rows())), 3)
+
+    def test_restore_all_carries_on(self):
+        for role in ("poster", "S01E01", "S01E02"):
+            self.asset(f"tv/Show/{role}.webp", picture(fmt="WEBP"))
+            self.service._save("tv", "Show", role, picture(fmt="WEBP", colour="blue"))
+        next(self.service.replaced_dir.glob("tv/Show/S01E01.*")).write_bytes(b"bad")
+        keys = [e[0] for e in m.restorable(self.service, m.inventory(self.service, "restore"))]
+        message = m.recover_all(self.service, keys + ["gone"])
+        self.assertIn("Restored 2 image(s) for Show. 1 could not be restored.", message)
+        self.assertIn("Skipped 1", message)
+        self.s.is_quiet = lambda: True
+        with self.assertRaises(Refused):
+            m.recover_all(self.service, keys)
+
     def test_legacy_and_expiry(self):
         path = self.service.replaced_dir / "tv/Show/poster.20250101-123456.webp"
         path.parent.mkdir(parents=True)

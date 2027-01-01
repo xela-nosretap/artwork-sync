@@ -52,6 +52,12 @@ class Jobs:
 
             def work():
                 return recover(service, action, args[0])
+        elif action == "restore-all":
+            from .maintenance import recover_all
+            items, label = [("restore", key) for key in args], "Restoring all artwork for a title"
+
+            def work():
+                return recover_all(service, args)
         elif action == "sync":
             items, label = [], "Checking folder names"
 

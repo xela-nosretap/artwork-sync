@@ -71,6 +71,8 @@ Use **Ignore** to move a finding to **Ignored** and exclude it from Health total
 
 **Restore** previews retained backups, including older timestamp-only filenames.
 They are grouped by TV shows and movies, then by title, with the first 10 images shown.
+**Restore all** puts back the most recent saved version of each image for a title,
+leaving out any already restored.
 Restoring saves the current artwork first. If the folder has moved, or the image
 has changed since the page loaded, the action stops. Reload to see fresh entries.
 Backups and ignored findings follow a folder when it is renamed to match Sonarr or Radarr.
