@@ -6,10 +6,17 @@ import unicodedata
 from dataclasses import dataclass
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+# Files only by their contents, so a renamed file can't reach other decoders.
+IMAGE_FORMATS = ("JPEG", "PNG", "WEBP")
 
 _FOLDER = re.compile(r"^(?P<title>.+?) \((?P<year>\d{4})\)(?P<tags>(?: ?\{[^{}]*\})*)$")
 _TMDB = re.compile(r"\{tmdb-(\d+)\}", re.I)
 _REGION = re.compile(r" \(?(?:US|UK|AU|Australia)\)?$")
+
+
+def is_litter(name: str) -> bool:
+    """Files that Finder and Windows leave behind when someone opens a folder."""
+    return name.startswith("._") or name.lower() in (".ds_store", "thumbs.db", "desktop.ini")
 
 
 def nfc(text: str) -> str:

@@ -5,14 +5,23 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, time
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
-def _time(value: str) -> time:
-    if not re.fullmatch(r"\d{1,2}:\d{2}", value):
-        raise ValueError(f"expected a time like 05:30, got {value!r}")
-    hour, minute = value.split(":")
-    return time(int(hour), int(minute))
+def _time(name: str, value: str) -> time:
+    try:
+        if re.fullmatch(r"\d{1,2}:\d{2}", value):
+            hour, minute = value.split(":")
+            return time(int(hour), int(minute))
+    except ValueError:
+        pass
+    raise ValueError(f"{name} should be a time like 05:30, not {value!r}")
+
+
+def _number(name: str, value: str, low: int, high: int) -> int:
+    if re.fullmatch(r"[0-9]{1,9}", value) and low <= int(value) <= high:
+        return int(value)
+    raise ValueError(f"{name} should be a whole number from {low} to {high}, not {value!r}")
 
 
 @dataclass
@@ -42,39 +51,52 @@ class Settings:
 
     @classmethod
     def from_env(cls, env=os.environ) -> "Settings":
-        missing = [
-            n for n in ("SONARR_API_KEY", "RADARR_API_KEY") if not env.get(n)
-        ]
+        def get(name, default=""):
+            """A setting left blank counts as not set."""
+            return env.get(name, "").strip() or default
+
+        def number(name, default, low, high):
+            return _number(name, get(name, str(default)), low, high)
+
+        def clock(name, default):
+            return _time(name, get(name, default))
+
+        missing = [n for n in ("SONARR_API_KEY", "RADARR_API_KEY") if not get(n)]
         if missing:
             raise ValueError("missing settings: " + ", ".join(missing))
         # Anything except an explicit "false" keeps the safe mode on.
-        report_only = env.get("REPORT_ONLY", "true").strip().lower() != "false"
-        apprise_url = env.get("APPRISE_URL", "").strip()
+        report_only = get("REPORT_ONLY", "true").lower() != "false"
+        apprise_url = get("APPRISE_URL")
         if apprise_url and not apprise_url.startswith(("http://", "https://")):
             raise ValueError("APPRISE_URL should look like http://apprise:8000/notify/KEY")
+        timezone = get("TZ", "Europe/London")
+        try:
+            ZoneInfo(timezone)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            raise ValueError(f"TZ should be a time zone like Europe/London, not {timezone!r}") from None
         return cls(
-            incoming=Path(env.get("INCOMING_DIR", "/incoming")),
-            assets=Path(env.get("ASSETS_DIR", "/assets")),
-            data=Path(env.get("DATA_DIR", "/data")),
-            sonarr_url=env.get("SONARR_URL", "http://sonarr:8989").rstrip("/"),
-            sonarr_key=env["SONARR_API_KEY"],
-            radarr_url=env.get("RADARR_URL", "http://radarr:7878").rstrip("/"),
-            radarr_key=env["RADARR_API_KEY"],
+            incoming=Path(get("INCOMING_DIR", "/incoming")),
+            assets=Path(get("ASSETS_DIR", "/assets")),
+            data=Path(get("DATA_DIR", "/data")),
+            sonarr_url=get("SONARR_URL", "http://sonarr:8989").rstrip("/"),
+            sonarr_key=get("SONARR_API_KEY"),
+            radarr_url=get("RADARR_URL", "http://radarr:7878").rstrip("/"),
+            radarr_key=get("RADARR_API_KEY"),
             report_only=report_only,
-            poll_seconds=int(env.get("POLL_SECONDS", "60")),
-            settle_seconds=int(env.get("SETTLE_SECONDS", "60")),
-            sync_time=_time(env.get("SYNC_TIME", "05:30")),
-            quiet_start=_time(env.get("QUIET_START", "06:25")),
-            quiet_end=_time(env.get("QUIET_END", "07:30")),
-            keep_days=int(env.get("KEEP_DAYS", "30")),
-            quality=int(env.get("WEBP_QUALITY", "85")),
-            port=int(env.get("PORT", "8080")),
-            timezone=env.get("TZ") or "Europe/London",
+            poll_seconds=number("POLL_SECONDS", 60, 1, 86400),
+            settle_seconds=number("SETTLE_SECONDS", 60, 0, 86400),
+            sync_time=clock("SYNC_TIME", "05:30"),
+            quiet_start=clock("QUIET_START", "06:25"),
+            quiet_end=clock("QUIET_END", "07:30"),
+            keep_days=number("KEEP_DAYS", 30, 1, 36500),
+            quality=number("WEBP_QUALITY", 85, 1, 100),
+            port=number("PORT", 8080, 1, 65535),
+            timezone=timezone,
             apprise_url=apprise_url,
-            apprise_tag=env.get("APPRISE_TAG", "").strip(),
-            notify_time=_time(env.get("NOTIFY_TIME") or "09:00"),
-            page_url=env.get("PAGE_URL", "").strip(),
-            build=env.get("BUILD_NUMBER", ""),
+            apprise_tag=get("APPRISE_TAG"),
+            notify_time=clock("NOTIFY_TIME", "09:00"),
+            page_url=get("PAGE_URL"),
+            build=get("BUILD_NUMBER"),
         )
 
     def now(self) -> datetime:

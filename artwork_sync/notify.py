@@ -7,7 +7,7 @@ import time
 import urllib.error
 import urllib.request
 
-from .maintenance import health_report
+from .maintenance import health_report, inventory_files
 
 TIMEOUT = 120  # Apprise can be slow to wake up
 RETRY_SECONDS = 900
@@ -62,7 +62,7 @@ class Reminder:
         """Return (title, body), or None when nothing is waiting."""
         store = self.service.store
         reviews = store.all("select * from reviews order by title, year")
-        failures = [p.name for p in self.service.failed_dir.rglob("*") if p.is_file()]
+        failures = [path.name for path, *_ in inventory_files(self.service, "retry")]
         if not reviews and not failures:
             return None
         one = len(reviews) == 1

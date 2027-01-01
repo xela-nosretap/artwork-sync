@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from pathlib import Path
+
+from .names import nfc
 
 SCHEMA = """
 create table if not exists links (
@@ -65,6 +68,26 @@ class Store:
 
     def set_state(self, name, value):
         self.run("insert or replace into state values (?,?)", name, value)
+
+    def folder_moved(self, kind, old, new):
+        """Carry ignored findings, and the last report, over to a folder's new name."""
+        old, new = f"{kind}/{old}", f"{kind}/{new}"
+
+        def moved(path):
+            plain = nfc(path)
+            return new + plain[len(old):] if plain == old or plain.startswith(old + "/") else path
+
+        with self._lock, self._db:
+            for label, path in self._db.execute("select label,path from ignored_health").fetchall():
+                if moved(path) != path:
+                    self._db.execute("insert or ignore into ignored_health values (?,?)", (label, moved(path)))
+                    self._db.execute("delete from ignored_health where label=? and path=?", (label, path))
+            row = self._db.execute("select value from state where name='health'").fetchone()
+            if row:
+                report = json.loads(row["value"])
+                report["issues"] = {label: [moved(p) for p in paths]
+                                    for label, paths in report["issues"].items()}
+                self._db.execute("update state set value=? where name='health'", (json.dumps(report),))
 
     def replace_pending(self, kind, proposals):
         """Swap in a fresh list, leaving dismissed proposals dismissed."""

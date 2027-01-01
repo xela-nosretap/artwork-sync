@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 import zipfile
+import zlib
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -23,6 +24,9 @@ KINDS = ("tv", "movies")
 MAX_IMAGE_BYTES = 100 * 1024 * 1024
 MAX_ZIP_BYTES = 4 * 1024 * 1024 * 1024
 LIBRARY_MAX_AGE = 600
+# One damaged image, including a damaged or locked zip member. The rest can carry on.
+BAD_IMAGE = (OSError, ValueError, SyntaxError, EOFError, RuntimeError, zlib.error,
+             zipfile.BadZipFile, Image.DecompressionBombError)
 
 logger = logging.getLogger("artwork")
 
@@ -227,9 +231,12 @@ class Service:
                 base = name.replace("\\", "/").rsplit("/", 1)[-1]
                 if base.startswith(".") or Path(base).suffix.lower() not in names.IMAGE_EXTENSIONS:
                     continue
-                if m.file_size > MAX_IMAGE_BYTES:
-                    raise ValueError(f"{base} is too large")
-                yield base, lambda m=m: archive.read(m)
+
+                def read(m=m):
+                    if m.file_size > MAX_IMAGE_BYTES:
+                        raise ValueError("image is too large")
+                    return archive.read(m)
+                yield base, read
 
     def _process_file(self, kind, path, lib, row=None):
         if path.suffix.lower() not in names.IMAGE_EXTENSIONS | {".zip"}:
@@ -268,7 +275,7 @@ class Service:
                 else:
                     self._hold(kind, art, webp, reason, suggestion)
                     held.add(f"{self._label(art)} ({reason})")
-            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
+            except BAD_IMAGE as error:
                 if isinstance(error, OSError) and error.errno:
                     raise  # disk trouble: keep the original and report it
                 errors += 1
@@ -343,7 +350,7 @@ class Service:
         return item.folder
 
     def to_webp(self, data):
-        with Image.open(io.BytesIO(data)) as image:
+        with Image.open(io.BytesIO(data), formats=names.IMAGE_FORMATS) as image:
             image.load()
             if image.format == "WEBP":
                 return data
@@ -462,6 +469,7 @@ class Service:
             except ValueError as error:
                 raise Refused(str(error))
             files = self.store.all("select * from review_files where review=?", review_id)
+            self._check_untracked(review_id)
             if review_id in self._incomplete or not files or any(
                     not (self.review_dir / f["path"]).is_file() for f in files):
                 raise Refused("Review files need attention. Check Recent activity.")
@@ -481,14 +489,19 @@ class Service:
                 self._remove_review(review_id)
                 self.log(f"Dismissed held artwork: {review['title']}")
 
-    def _remove_review(self, review_id):
-        self.check_can_write()
+    def _check_untracked(self, review_id):
         directory = self.review_dir / str(int(review_id))
         if directory.exists():
             known = {self.review_dir / r["path"] for r in self.store.all(
                 "select path from review_files where review=?", review_id)}
-            if set(directory.iterdir()) - known:
+            if any(p not in known and not names.is_litter(p.name) for p in directory.iterdir()):
                 raise Refused("Untracked files in review folder. Check before removing.")
+
+    def _remove_review(self, review_id):
+        self.check_can_write()
+        self._check_untracked(review_id)
+        directory = self.review_dir / str(int(review_id))
+        if directory.exists():
             shutil.rmtree(directory)
         self.store.run("delete from review_files where review=?", review_id)
         self.store.run("delete from reviews where id=?", review_id)
@@ -507,7 +520,7 @@ class Service:
                     self._incomplete.add(rid)
                     self.log(f"Review {rid} has missing files. Automatic filing paused", "warning")
             for path in self.review_dir.rglob("*"):
-                if path.is_file() and path not in recorded:
+                if path.is_file() and path not in recorded and not names.is_litter(path.name):
                     self.log(f"Untracked review file retained: {path}", "warning")
                     if path.parent.name.isdigit():
                         self._incomplete.add(int(path.parent.name))
@@ -587,7 +600,12 @@ class Service:
 
         for item in lib.items:
             if item.folder in present:
-                if len(lib.by_folder[item.folder]) == 1 and links.get(item.id) != item.folder:
+                old = links.get(item.id)
+                if len(lib.by_folder[item.folder]) == 1 and old != item.folder:
+                    # Renamed outside this app, for example by hand.
+                    if old and old not in present and (
+                            self.s.report_only or not self._folder_moved(kind, old, item.folder)):
+                        continue  # the link still names the old folder, so this is tried again
                     self.store.run("insert or replace into links values (?,?,?)",
                                    kind, item.id, item.folder)
                 continue
@@ -651,8 +669,10 @@ class Service:
                     self.log(message, "warning")
                     messages.append(message)
                     continue
+                # If backups couldn't follow, remember the old name so the next check tries again.
+                moved = self._folder_moved(row["kind"], row["source"], row["target"])
                 self.store.run("insert or replace into links values (?,?,?)",
-                               row["kind"], row["item"], row["target"])
+                               row["kind"], row["item"], row["target"] if moved else row["source"])
                 self.store.run("delete from renames where kind=? and (source=? or target=?)",
                                row["kind"], row["source"], row["target"])
                 self.log(f"Renamed {row['kind']}: {row['source']} -> {row['target']}")
@@ -665,6 +685,25 @@ class Service:
 
     def restore_dismissed(self, kind):
         self.store.run("update renames set status='pending' where status='dismissed' and kind=?", kind)
+
+    def _folder_moved(self, kind, old, new):
+        """Keep backups and ignored findings with a renamed folder."""
+        try:
+            self.store.folder_moved(kind, old, new)
+            root = self.replaced_dir / kind
+            if root.is_dir():
+                target = root / new
+                for source in [p for p in root.iterdir() if names.nfc(p.name) == old and p.is_dir()]:
+                    if not os.path.lexists(target):
+                        os.rename(source, target)
+                        continue
+                    for path in list(source.iterdir()):
+                        if not os.path.lexists(target / path.name):
+                            os.rename(path, target / path.name)
+            return True
+        except OSError as error:
+            self.log(f"Could not move saved backups for {old}, will try again: {error}", "warning")
+            return False
 
     def _rename(self, kind, source, target):
         self.check_can_write()

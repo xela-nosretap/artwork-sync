@@ -615,6 +615,13 @@ class Config(unittest.TestCase):
             Settings.from_env({**env, "APPRISE_URL": "apprise/notify/x"})
         s = Settings.from_env({**env, "NOTIFY_TIME": "", "APPRISE_URL": ""})
         self.assertEqual((s.notify_time, s.apprise_url), (clock(9, 0), ""))
+        blank = {n: "" for n in ("KEEP_DAYS", "SYNC_TIME", "QUIET_START", "POLL_SECONDS", "PORT",
+                                 "TZ", "SONARR_URL", "DATA_DIR", "REPORT_ONLY")}
+        self.assertEqual(Settings.from_env({**env, **blank}), Settings.from_env(env))
+        for name, value in (("KEEP_DAYS", "-1"), ("KEEP_DAYS", "0"), ("KEEP_DAYS", "x"), ("SYNC_TIME", "25:00"),
+                            ("QUIET_END", "7"), ("WEBP_QUALITY", "101"), ("PORT", "0"), ("TZ", "Nope/Zone")):
+            with self.assertRaisesRegex(ValueError, name):
+                Settings.from_env({**env, name: value})
         self.assertTrue(s.is_quiet(datetime(2026, 1, 1, 6, 30)))
         self.assertFalse(s.is_quiet(datetime(2026, 1, 1, 7, 30)))
         s.quiet_start, s.quiet_end = clock(23, 0), clock(1, 0)

@@ -30,7 +30,9 @@ The page has no login, so don't expose it outside your home network.
 | `NOTIFY_TIME` | `09:00` | When the reminder is sent, if artwork needs a folder name |
 | `PAGE_URL` | | Address of this page, added to the reminder |
 
-Tests: `pip install -r requirements.txt && python -m unittest discover -s tests -t .`
+Times, numbers and the time zone are checked at startup. A setting left blank uses its default.
+
+Tests (Python 3.11 or newer): `pip install -r requirements.txt && python -m unittest discover -s tests -t .`
 
 ## Recovery and review
 
@@ -70,6 +72,7 @@ Use **Ignore** to move a finding to **Ignored** and exclude it from Health total
 **Restore** previews retained backups, including older timestamp-only filenames.
 Restoring saves the current artwork first. If the folder has moved, or the image
 has changed since the page loaded, the action stops. Reload to see fresh entries.
+Backups and ignored findings follow a folder when it is renamed to match Sonarr or Radarr.
 
 **Failed imports** lists retained originals and failure information where available.
 **Retry import** submits the entire original for normal processing after the usual

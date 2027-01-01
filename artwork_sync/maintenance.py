@@ -44,7 +44,7 @@ def inspect_folder(folder, kind, issues):
                 issues["Duplicate roles"].append(label)
             roles.add(role)
         try:
-            with Image.open(path) as image:
+            with Image.open(path, formats=names.IMAGE_FORMATS) as image:
                 image.load()
                 w, h = image.size
                 if image.format not in ("JPEG", "PNG", "WEBP"):
@@ -145,7 +145,7 @@ def inventory_files(service, action):
     root = service.replaced_dir if action == "restore" else service.failed_dir
     for path in root.glob("*/*/*"):
         kind, folder, name = path.relative_to(root).parts
-        if kind not in KINDS or any(p.is_symlink() for p in (path, path.parent, path.parent.parent)):
+        if kind not in KINDS or names.is_litter(name) or any(p.is_symlink() for p in (path, path.parent, path.parent.parent)):
             continue
         match = BACKUP.fullmatch(name)
         if action == "restore" and not match:

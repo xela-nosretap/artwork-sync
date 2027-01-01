@@ -18,6 +18,7 @@ from PIL import Image
 
 from .jobs import Jobs
 from . import maintenance
+from .names import IMAGE_FORMATS
 from .notify import send_test
 from .service import Refused
 
@@ -139,7 +140,7 @@ def image_bytes(path, full):
     try:
         if full:
             return path.read_bytes()
-        with Image.open(path) as image:
+        with Image.open(path, formats=IMAGE_FORMATS) as image:
             image.thumbnail((640, 360))
             out = io.BytesIO()
             image.save(out, "WEBP", quality=80)
