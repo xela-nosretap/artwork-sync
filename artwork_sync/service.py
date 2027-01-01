@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import io
+import json
 import logging
 import os
 import re
 import shutil
 import threading
 import time
+import uuid
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -41,11 +43,15 @@ class Service:
         for d in (self.review_dir, self.processed_dir, self.replaced_dir):
             d.mkdir(exist_ok=True)
         self.store = Store(settings.data / "artwork.db")
+        self.failed_dir = settings.data / "failed"
+        self.failed_dir.mkdir(exist_ok=True)
+        self._batch = {}
         self._libraries = {}
         self._seen = {}
         self._reported = {}
         self.last_sync = ""
         self.problems = {}
+        self._incomplete = set()
         self.activity = ""  # what is happening now, for the page
 
     # -- helpers ----------------------------------------------------------
@@ -80,6 +86,9 @@ class Service:
             return {names.nfc(e.name): e.name for e in entries
                     if not e.name.startswith((".", "@")) and e.is_dir()}
 
+    def _folders(self, kind):
+        return self._batch[kind] if kind in self._batch else self.folders(kind)
+
     def check_can_write(self):
         if self.s.report_only:
             raise Refused("Report-only mode is on, so nothing can be changed.")
@@ -113,6 +122,7 @@ class Service:
         for path in [p for p in self._seen if root in p.parents and p not in present]:
             del self._seen[path]
             self._reported.pop(path, None)
+            self.store.run("delete from intake where path=?", str(path))
         return ready
 
     def process_incoming(self, startup=False):
@@ -131,17 +141,58 @@ class Service:
                     self._problem(kind, error)
                     continue
                 self.problems.pop(kind, None)
-                for path, signature in ready:
-                    try:
-                        with self._doing(f"Processing {path.name}"):
-                            done = self._process_file(kind, path, lib)
-                    except Exception as error:
-                        self.log(f"Could not process {path.name}: {error}", "warning")
-                        done = False
-                    if self.s.report_only or not done:
-                        self._reported[path] = signature
-                    else:
-                        self._archive(path)
+                self._batch[kind] = self.folders(kind)
+                try:
+                    for path, signature in ready:
+                        try:
+                            with self._doing(f"Processing {path.name}"):
+                                self._import(kind, path, signature, lib)
+                        except Refused:
+                            return  # resume at the next unprocessed member after quiet time
+                finally:
+                    self._batch.clear()
+
+    def _import(self, kind, path, signature, lib):
+        if self.s.report_only or path.suffix.lower() not in names.IMAGE_EXTENSIONS | {".zip"}:
+            try:
+                self._process_file(kind, path, lib)
+            except Exception as error:
+                self.log(f"Could not inspect {path.name}: {error}", "warning")
+            self._reported[path] = signature
+            return
+        self.check_can_write()
+        key = str(path)
+        row = self.store.one("select * from intake where path=? and signature=?", key, str(signature))
+        if row and row["retry"] > time.time():
+            return
+        if not row:
+            self.store.run("insert or replace into intake values (?,?,0,0,0,0)", key, str(signature))
+        try:
+            complete = self._process_file(kind, path, lib, row)
+            self.check_can_write()
+            stat = path.stat()
+            if (stat.st_size, stat.st_mtime_ns) != signature:
+                return
+            self._archive(path, failed=not complete)
+        except Refused:
+            raise
+        except Exception as error:
+            delays = (300, 900, 3600)
+            attempt = row["attempts"] if row else 0
+            if attempt < len(delays):
+                delay = delays[attempt]
+                self.store.run("update intake set attempts=attempts+1,retry=? where path=?",
+                               time.time() + delay, key)
+                self.log(f"Could not process {path.name}: {error}. Retry in {delay//60} minutes", "warning")
+                return
+            self.check_can_write()
+            stat = path.stat()
+            if (stat.st_size, stat.st_mtime_ns) != signature:
+                return
+            self.log(f"Retries exhausted for {path.name}: {error}", "warning")
+            self._archive(path, failed=True)
+        self.store.run("delete from intake where path=?", key)
+        self._seen.pop(path, None)
 
     def _problem(self, kind, error):
         app = "Sonarr" if kind == "tv" else "Radarr"
@@ -175,18 +226,26 @@ class Service:
                     raise ValueError(f"{base} is too large")
                 yield base, lambda m=m: archive.read(m)
 
-    def _process_file(self, kind, path, lib):
+    def _process_file(self, kind, path, lib, row=None):
         if path.suffix.lower() not in names.IMAGE_EXTENSIONS | {".zip"}:
             self.log(f"Left in incoming, only zips and images are supported: {path.name}", "warning")
             return False
         filed, held, skipped, count = {}, set(), [], 0
-        for name, read in self._images(path):
-            count += 1
+        errors = row["errors"] if row else 0
+        start = row["position"] if row else 0
+        for count, (name, read) in enumerate(self._images(path), 1):
+            if count <= start:
+                continue
+            if not self.s.report_only:
+                self.check_can_write()
             art = names.parse_artwork(Path(name).stem)
             if art.ignored:
                 skipped.append(name)
                 continue
             if not art.role:
+                errors += 1
+                if not self.s.report_only:
+                    self._checkpoint(path, count, errors)
                 self.log(f"Don't know what this image is for: {name}", "warning")
                 continue
             folder, reason, suggestion = self.destination(kind, art, lib)
@@ -207,7 +266,9 @@ class Service:
             except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
                 if isinstance(error, OSError) and error.errno:
                     raise  # disk trouble: keep the original and report it
+                errors += 1
                 self.log(f"Could not read the image {name}: {error}", "warning")
+            self._checkpoint(path, count, errors)
         if not count:
             self.log(f"No images found in {path.name}", "warning")
             return False
@@ -218,7 +279,12 @@ class Service:
             self.log(f"{'Would hold' if self.s.report_only else 'Held'} for review: {label}", "warning")
         if skipped:
             self.log(f"Skipped {len(skipped)} thumb image(s) Kometa doesn't use from {path.name}")
-        return True
+        if errors:
+            self.log(f"{path.name}: {errors} failed image(s). Original retained in failed", "warning")
+        return not errors
+
+    def _checkpoint(self, path, position, errors):
+        self.store.run("update intake set position=?, errors=? where path=?", position, errors, str(path))
 
     @staticmethod
     def _summary(roles):
@@ -236,7 +302,7 @@ class Service:
 
     def destination(self, kind, art, lib):
         """Return (folder, reason, suggestion); folder is None when unsure."""
-        present = self.folders(kind)
+        present = self._folders(kind)
         if art.year is None:
             exact = [f for f in present if names.parse_folder(f).year is None
                      and names.key(f) == names.key(art.title)]
@@ -285,26 +351,36 @@ class Service:
 
     def _save(self, kind, folder, role, data):
         folder = names.safe_folder(folder)
-        real = self.folders(kind).get(folder, folder)
+        self.check_can_write()
+        real = self._folders(kind).get(folder, folder)
         directory = self.s.assets / kind / real
         directory.mkdir(exist_ok=True)
+        if kind in self._batch:
+            self._batch[kind][folder] = real
         target = directory / f"{role}.webp"
         if target.exists():
             if target.read_bytes() == data:
                 return
             stamp = self.s.now().strftime("%Y%m%d-%H%M%S")
-            backup = self.replaced_dir / kind / real / f"{role}.{stamp}.webp"
+            backup = self.replaced_dir / kind / real / f"{role}.{stamp}.{uuid.uuid4().hex}.webp"
             backup.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(target, backup)
+            with backup.open("xb") as out, target.open("rb") as src:
+                shutil.copyfileobj(src, out)
         temporary = directory / f".{role}.webp.partial"
         try:
             temporary.write_bytes(data)
+            self.check_can_write()
             os.replace(temporary, target)
         finally:
             if temporary.exists():
                 temporary.unlink()
 
-    def _archive(self, path):
+    def _archive(self, path, failed=False):
+        if failed:
+            directory = self.failed_dir / path.relative_to(self.s.incoming).parts[0] / uuid.uuid4().hex
+            directory.mkdir(parents=True)
+            shutil.move(str(path), str(directory / path.name))
+            return
         stamp = self.s.now().strftime("%Y%m%d-%H%M%S")
         target, n = self.processed_dir / f"{stamp} {path.name}", 1
         while target.exists():
@@ -314,34 +390,59 @@ class Service:
 
     def clean_up(self):
         """Remove this app's own old copies. Never touches the assets folder."""
+        if self.s.report_only or self.s.is_quiet():
+            return
         limit = time.time() - self.s.keep_days * 86400
         for root in (self.processed_dir, self.replaced_dir):
             for path in root.rglob("*"):
                 if path.is_file() and not path.is_symlink() and path.stat().st_mtime < limit:
+                    if self.s.is_quiet():
+                        return
                     path.unlink()
 
     # -- artwork waiting for a decision -----------------------------------
 
     def _hold(self, kind, art, data, reason, suggestion):
+        self.check_can_write()
         k, year = names.key(art.title) or art.title, art.year or 0
+        variants = self.store.all(
+            "select r.id, f.path from reviews r join review_files f on r.id=f.review "
+            "where kind=? and year=? and (title_key=? or substr(title_key,1,length(?)+1)=?||char(31)) "
+            "and role=?", kind, year, k, k, k, art.role)
+        for variant in variants:
+            if (self.review_dir / variant["path"]).read_bytes() == data:
+                return
+        if variants:
+            reason = "Alternative versions available. Choose manually"
+            for variant in variants:
+                self.store.run("update reviews set reason=?,revision=revision+1 where id=?", reason, variant["id"])
+            k += "\x1f" + uuid.uuid4().hex
         self.store.run(
             "insert into reviews (kind,title,title_key,year,reason,suggestion,created) "
             "values (?,?,?,?,?,?,?) on conflict (kind,title_key,year) do update "
-            "set reason=excluded.reason, suggestion=excluded.suggestion",
+            "set suggestion=excluded.suggestion",
             kind, art.title, k, year, reason, suggestion, self.s.now().strftime("%Y-%m-%d"))
         review = self.store.one(
             "select id from reviews where kind=? and title_key=? and year=?", kind, k, year)["id"]
         directory = self.review_dir / str(review)
         directory.mkdir(exist_ok=True)
         path = directory / f"{art.role}.webp"
-        path.write_bytes(data)
+        temporary = path.with_suffix(".partial")
+        try:
+            temporary.write_bytes(data)
+            self.check_can_write()
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
         self.store.run("insert or replace into review_files values (?,?,?)",
                        review, art.role, str(path.relative_to(self.review_dir)))
 
-    def file_review(self, review_id, folder):
+    def file_review(self, review_id, folder, revision=None):
         with self._doing("Filing artwork"):
             self.check_can_write()
             review = self.store.one("select * from reviews where id=?", review_id)
+            if review and revision is not None and review["revision"] != revision:
+                raise Refused("Artwork changed. Reload before filing.")
             if not review:
                 raise Refused("That artwork has already been dealt with.")
             try:
@@ -349,29 +450,87 @@ class Service:
             except ValueError as error:
                 raise Refused(str(error))
             files = self.store.all("select * from review_files where review=?", review_id)
+            if review_id in self._incomplete or not files or any(
+                    not (self.review_dir / f["path"]).is_file() for f in files):
+                raise Refused("Review files need attention. Check Recent activity.")
             for f in files:
                 self._save(review["kind"], folder, f["role"],
                            (self.review_dir / f["path"]).read_bytes())
             self._remove_review(review_id)
             self.log(f"Filed {len(files)} held image(s) in {review['kind']}/{folder}")
 
-    def dismiss_review(self, review_id):
+    def dismiss_review(self, review_id, revision=None):
         with self.lock:
+            self.check_can_write()
             review = self.store.one("select * from reviews where id=?", review_id)
+            if review and revision is not None and review["revision"] != revision:
+                raise Refused("Artwork changed. Reload before discarding.")
             if review:
                 self._remove_review(review_id)
                 self.log(f"Dismissed held artwork: {review['title']}")
 
     def _remove_review(self, review_id):
-        shutil.rmtree(self.review_dir / str(int(review_id)), ignore_errors=True)
+        self.check_can_write()
+        directory = self.review_dir / str(int(review_id))
+        if directory.exists():
+            known = {self.review_dir / r["path"] for r in self.store.all(
+                "select path from review_files where review=?", review_id)}
+            if set(directory.iterdir()) - known:
+                raise Refused("Untracked files in review folder. Check before removing.")
+            shutil.rmtree(directory)
         self.store.run("delete from review_files where review=?", review_id)
         self.store.run("delete from reviews where id=?", review_id)
+
+    def reconcile(self):
+        """Keep unmatched files for inspection. Never discard uncertain records."""
+        with self.lock:
+            self._incomplete.clear()
+            recorded = set()
+            for row in self.store.all("select id from reviews"):
+                rid = row["id"]
+                files = self.store.all("select path from review_files where review=?", rid)
+                paths = {self.review_dir / f["path"] for f in files}
+                recorded.update(paths)
+                if not paths or not all(p.is_file() for p in paths):
+                    self._incomplete.add(rid)
+                    self.log(f"Review {rid} has missing files. Automatic filing paused", "warning")
+            for path in self.review_dir.rglob("*"):
+                if path.is_file() and path not in recorded:
+                    self.log(f"Untracked review file retained: {path}", "warning")
+                    if path.parent.name.isdigit():
+                        self._incomplete.add(int(path.parent.name))
+            for kind in KINDS:
+                for path in (self.s.assets / kind).glob(".renaming *"):
+                    source = path.name[len(".renaming "):]
+                    if not source or source.startswith(".") or not self.store.one(
+                            "select id from renames where kind=? and source=? and status='pending'",
+                            kind, names.nfc(source)):
+                        self.log(f"Unrecognised temporary folder retained: {path}", "warning")
+                        continue
+                    old = path.with_name(source)
+                    if not self.s.report_only and not self.s.is_quiet() and not os.path.lexists(old):
+                        os.rename(path, old)
+                        self.log(f"Restored interrupted rename: {old.name}")
+                    else:
+                        self.log(f"Check interrupted rename: {path}", "warning")
+            for row in self.store.all("select path from intake"):
+                if not Path(row["path"]).exists():
+                    self.store.run("delete from intake where path=?", row["path"])
 
     def retry_reviews(self):
         """File held artwork that now has a certain match."""
         if self.s.report_only or self.s.is_quiet():
             return
+        reserved = set()
+        for row in self.store.all("select payload from queue"):
+            action, args = json.loads(row["payload"])
+            if action in ("file", "dismiss"):
+                reserved.add(args[0])
         for review in self.store.all("select * from reviews"):
+            if review["id"] in reserved:
+                continue
+            if review["reason"].startswith("Alternative versions") or review["id"] in self._incomplete:
+                continue
             art = names.Artwork(review["title"], review["year"] or None, "poster")
             try:
                 folder, _, _ = self.destination(review["kind"], art, self.library(review["kind"]))
@@ -379,7 +538,10 @@ class Service:
                 self._problem(review["kind"], error)
                 continue
             if folder:
-                self.file_review(review["id"], folder)
+                try:
+                    self.file_review(review["id"], folder)
+                except (OSError, Refused) as error:
+                    self.log(f"Could not file review {review['id']}: {error}", "warning")
 
     # -- folder names -----------------------------------------------------
 
@@ -466,7 +628,13 @@ class Service:
                     continue
                 try:
                     self._rename(row["kind"], row["source"], row["target"])
-                except (OSError, Refused, ValueError) as error:
+                except Refused as error:
+                    if self.s.is_quiet():
+                        raise
+                    messages.append(str(error))
+                    self.log(f"Could not rename {row['source']}: {error}", "warning")
+                    continue
+                except (OSError, ValueError) as error:
                     message = f"Could not rename {row['source']}: {error}"
                     self.log(message, "warning")
                     messages.append(message)
@@ -487,6 +655,7 @@ class Service:
         self.store.run("update renames set status='pending' where status='dismissed' and kind=?", kind)
 
     def _rename(self, kind, source, target):
+        self.check_can_write()
         present = self.folders(kind)
         if source not in present:
             raise Refused("the folder no longer exists")
@@ -495,12 +664,14 @@ class Service:
         root = self.s.assets / kind
         old, new = root / present[source], root / names.safe_folder(target)
         if not os.path.lexists(new):
+            self.check_can_write()
             os.rename(old, new)
             return
         # The disk sees both names as one folder, for example a change of case.
         temporary = root / f".renaming {old.name}"
         if os.path.lexists(temporary):
             raise Refused(f"a temporary folder is in the way: {temporary.name}")
+        self.check_can_write()
         os.rename(old, temporary)
         try:
             if os.path.lexists(new):

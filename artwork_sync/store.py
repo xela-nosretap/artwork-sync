@@ -8,16 +8,19 @@ SCHEMA = """
 create table if not exists links (
   kind text, item text, folder text, primary key (kind, item));
 create table if not exists renames (
-  id integer primary key, kind text, item text, source text, target text,
+  id integer primary key autoincrement, kind text, item text, source text, target text,
   reason text, certain integer, status text default 'pending',
   unique (kind, source, target));
 create table if not exists reviews (
-  id integer primary key, kind text, title text, title_key text, year integer,
+  id integer primary key autoincrement, kind text, title text, title_key text, year integer,
   reason text, suggestion text, created text, unique (kind, title_key, year));
 create table if not exists review_files (
   review integer, role text, path text, primary key (review, role));
 create table if not exists log (
   id integer primary key, at text, level text, message text);
+create table if not exists queue (id integer primary key autoincrement, payload text);
+create table if not exists intake (path text primary key, signature text, position integer,
+  errors integer, attempts integer, retry real);
 create table if not exists state (name text primary key, value text);
 """
 
@@ -29,6 +32,18 @@ class Store:
         self._lock = threading.RLock()
         with self._lock, self._db:
             self._db.executescript(SCHEMA)
+            self._db.execute("begin immediate")
+            for table in ("reviews", "renames"):
+                sql = self._db.execute("select sql from sqlite_master where name=?", (table,)).fetchone()[0]
+                if "autoincrement" not in sql.lower():
+                    self._db.execute(f"alter table {table} rename to previous")
+                    self._db.execute(sql.replace("id integer primary key", "id integer primary key autoincrement"))
+                    self._db.execute(f"insert into {table} select * from previous")
+                    self._db.execute("drop table previous")
+            if "revision" not in [r[1] for r in self._db.execute("pragma table_info(reviews)")]:
+                self._db.execute("alter table reviews add column revision integer default 0")
+            self._db.execute("""create trigger if not exists review_changed after insert on review_files
+                begin update reviews set revision=revision+1 where id=new.review; end""")
 
     def all(self, sql, *args):
         with self._lock:
@@ -52,10 +67,10 @@ class Store:
     def replace_pending(self, kind, proposals):
         """Swap in a fresh list, leaving dismissed proposals dismissed."""
         with self._lock, self._db:
-            fresh = {(p["source"], p["target"]) for p in proposals}
+            fresh = {(p["source"], p["target"], p["item"], p["certain"], p["reason"]) for p in proposals}
             for row in self._db.execute(
                     "select * from renames where kind=? and status='pending'", (kind,)).fetchall():
-                if (row["source"], row["target"]) not in fresh:
+                if (row["source"], row["target"], row["item"], row["certain"], row["reason"]) not in fresh:
                     self._db.execute("delete from renames where id=?", (row["id"],))
             for p in proposals:
                 self._db.execute(

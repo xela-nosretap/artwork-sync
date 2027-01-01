@@ -25,7 +25,8 @@ def main():
         (settings.incoming / kind).mkdir(parents=True, exist_ok=True)
 
     service = Service(settings)
-    jobs = Jobs()
+    service.reconcile()
+    jobs = Jobs(service)
     reminder = Reminder(service)
     server = make_server(service, settings.port, jobs=jobs)
     threading.Thread(target=server.serve_forever, daemon=True).start()

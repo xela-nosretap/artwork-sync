@@ -60,17 +60,22 @@ class Reminder:
         """Return (title, body), or None when nothing is waiting."""
         store = self.service.store
         reviews = store.all("select * from reviews order by title, year")
-        if not reviews:
+        failures = [p.name for p in self.service.failed_dir.rglob("*") if p.is_file()]
+        if not reviews and not failures:
             return None
         one = len(reviews) == 1
         lines = [f"- {self.service._label_row(r)}: {r['reason']}" for r in reviews[:TITLES_SHOWN]]
         if len(reviews) > TITLES_SHOWN:
             lines.append(f"- and {len(reviews) - TITLES_SHOWN} more")
+        if failures:
+            lines += ["", f"Failed imports ({len(failures)}):", *failures[:TITLES_SHOWN]]
         renames = store.one("select count(*) n from renames where status='pending'")["n"]
         if renames:
             lines += ["", f"Folder renames waiting for approval: {renames}"]
         if self.s.page_url:
             lines += ["", self.s.page_url]
+        if not reviews:
+            return "Artwork sync: failed imports", "\n".join(lines).strip()
         return (f"Artwork sync: {len(reviews)} {'item needs' if one else 'items need'} a folder name",
                 "\n".join(lines))
 

@@ -264,11 +264,11 @@ def render(service, token, jobs, message="", tab="tv", nonce=""):
                 f'{e(r["reason"])}</p><p class=soft>{len(files)} image(s): '
                 f'{e(service._summary([f["role"] for f in files]))}</p>'
                 f'{thumbnails(service, r["id"], title, files)}'
-                f'<form method=post action=/reviews class=actions autocomplete=off>{hidden}<input type=hidden name=id value={r["id"]}>'
+                f'<form method=post action=/reviews class=actions autocomplete=off>{hidden}<input type=hidden name=id value={r["id"]}><input type=hidden name=revision value={r["revision"]}>'
                 f'<input type=text name=folder aria-label="Folder name for {e(title, quote=True)}" '
                 f'placeholder="Folder name" value="{e(r["suggestion"], quote=True)}">'
                 f'<button class=main name=action value=file{off or locked}>Put in this folder</button>'
-                f'<button name=action value=dismiss formnovalidate{off}>Discard</button></form></li>')
+                f'<button name=action value=dismiss formnovalidate{off or locked}>Discard</button></form></li>')
         out.append("</ul><p class=soft>Artwork for a title you add to Sonarr or Radarr later is "
                    "filed automatically.</p>")
     else:
@@ -279,7 +279,7 @@ def render(service, token, jobs, message="", tab="tv", nonce=""):
 
 
 def make_server(service, port, host="", jobs=None):
-    jobs = jobs or Jobs()
+    jobs = jobs or Jobs(service)
     token = secrets.token_urlsafe(24)  # stops other websites submitting the forms
 
     class Handler(BaseHTTPRequestHandler):
@@ -361,10 +361,7 @@ def make_server(service, port, host="", jobs=None):
                 if action == "approve":
                     service.check_can_write()
 
-                    def rename():
-                        count, messages = service.approve(ids)
-                        return " ".join([f"Renamed {count} folder(s)."] + messages[:3])
-                    return jobs.add("Renaming folders", rename, [("rename", i) for i in ids])
+                    return jobs.submit("rename", ids)
                 if action == "dismiss":
                     service.dismiss(ids)
                     return f"Hid {len(ids)} rename(s)."
@@ -373,26 +370,16 @@ def make_server(service, port, host="", jobs=None):
                 item = ("review", review)
                 if item in jobs.locked_items():
                     return "That artwork is already being dealt with."
-                if action == "file":
+                if action in ("file", "dismiss"):
                     service.check_can_write()
-
-                    def file():
-                        service.file_review(review, folder)
-                        return "Artwork filed."
-                    return jobs.add("Filing artwork", file, [item])
-                if action == "dismiss":
-                    def discard():
-                        service.dismiss_review(review)
-                        return "Artwork discarded."
-                    return jobs.add("Discarding artwork", discard, [item])
+                    revision = int(first("revision"))
+                    args = [review, folder, revision] if action == "file" else [review, revision]
+                    return jobs.submit(action, args)
             if path == "/sync":
                 if action == "restore":
                     service.restore_dismissed(first("tab"))
 
-                def check():
-                    service.sync()
-                    return "Folder names checked."
-                return jobs.add("Checking folder names", check)
+                return jobs.submit("sync", [])
             if path == "/settings" and action == "test":
                 if not service.s.apprise_url:
                     return "Set APPRISE_URL first."
